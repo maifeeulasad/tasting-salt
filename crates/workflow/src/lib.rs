@@ -1,0 +1,424 @@
+//! Pure workflow compiler (`salt-workflow`): `Workflow (AST) -> validate -> WorkflowIr -> ExecutionPlan`.
+//!
+//! Contains **zero I/O** and **zero async runtime** dependencies. All structural errors,
+//! missing step references, cycle detection, and expression syntax errors surface here
+//! before any HTTP request is executed.
+
+use indexmap::IndexMap;
+use salt_error::{Result, SaltError};
+use salt_expr::ScriptEngine;
+use salt_model::{Edge, Step, StepKind, Workflow};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Severity of a compiler [`Diagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// Structured compiler diagnostic emitted during workflow validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub step_id: Option<String>,
+    pub message: String,
+}
+
+/// Validated, topologically sorted Intermediate Representation of a [`Workflow`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowIr {
+    pub id: String,
+    pub name: String,
+    pub version: u32,
+    /// Steps in deterministic topological execution order.
+    pub ordered_steps: Vec<Step>,
+    /// Map from `step_id` to outgoing dependency [`Edge`]s.
+    pub outgoing_edges: IndexMap<String, Vec<Edge>>,
+    /// Map from `step_id` to incoming dependency step IDs.
+    pub incoming_deps: IndexMap<String, Vec<String>>,
+    /// Declared input parameters.
+    pub inputs: Vec<salt_model::ParamDecl>,
+    /// Named environments from the workflow definition.
+    pub environments: IndexMap<String, IndexMap<String, Value>>,
+    /// Output expression bindings (`name -> rhai expr`).
+    pub outputs: IndexMap<String, String>,
+    /// Non-fatal compiler warnings.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Concrete per-run execution plan with resolved input parameters and environment variables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub ir: WorkflowIr,
+    pub resolved_inputs: IndexMap<String, Value>,
+    pub resolved_env: IndexMap<String, Value>,
+}
+
+impl WorkflowIr {
+    /// Validates and lowers a [`Workflow`] AST into a topologically sorted [`WorkflowIr`].
+    pub fn compile(workflow: &Workflow, engine: &dyn ScriptEngine) -> Result<Self> {
+        let mut diagnostics = Vec::new();
+        let mut step_map: IndexMap<String, Step> = IndexMap::new();
+
+        if workflow.steps.is_empty() {
+            return Err(SaltError::validation("workflow must contain at least one step"));
+        }
+
+        // 1. Check duplicate step IDs and pre-compile expressions.
+        for step in &workflow.steps {
+            if step.id.trim().is_empty() {
+                return Err(SaltError::validation("step id cannot be empty"));
+            }
+            if step_map.contains_key(&step.id) {
+                return Err(SaltError::validation(format!(
+                    "duplicate step id `{}`",
+                    step.id
+                )));
+            }
+            validate_step_expressions(step, engine)?;
+            step_map.insert(step.id.clone(), step.clone());
+        }
+
+        // 2. Validate branch targets exist.
+        for step in &workflow.steps {
+            if let StepKind::Branch(b) = &step.kind {
+                if !step_map.contains_key(&b.then_step) {
+                    return Err(SaltError::validation(format!(
+                        "branch step `{}` references unknown `then_step` `{}`",
+                        step.id, b.then_step
+                    )));
+                }
+                if let Some(ref else_id) = b.else_step {
+                    if !step_map.contains_key(else_id) {
+                        return Err(SaltError::validation(format!(
+                            "branch step `{}` references unknown `else_step` `{}`",
+                            step.id, else_id
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 3. Build adjacency list and in-degree table from explicit edges.
+        let mut outgoing_edges: IndexMap<String, Vec<Edge>> = IndexMap::new();
+        let mut incoming_deps: IndexMap<String, Vec<String>> = IndexMap::new();
+        let mut in_degree: HashMap<String, usize> = HashMap::new();
+
+        for id in step_map.keys() {
+            outgoing_edges.insert(id.clone(), Vec::new());
+            incoming_deps.insert(id.clone(), Vec::new());
+            in_degree.insert(id.clone(), 0);
+        }
+
+        for edge in &workflow.edges {
+            if !step_map.contains_key(&edge.from) {
+                return Err(SaltError::validation(format!(
+                    "edge references unknown source step `{}`",
+                    edge.from
+                )));
+            }
+            if !step_map.contains_key(&edge.to) {
+                return Err(SaltError::validation(format!(
+                    "edge references unknown target step `{}`",
+                    edge.to
+                )));
+            }
+            if edge.from == edge.to {
+                return Err(SaltError::cycle(format!(
+                    "self-loop detected on step `{}`",
+                    edge.from
+                )));
+            }
+            if let Some(ref guard) = edge.guard {
+                engine.compile_check(guard)?;
+            }
+
+            outgoing_edges
+                .entry(edge.from.clone())
+                .or_default()
+                .push(edge.clone());
+            incoming_deps
+                .entry(edge.to.clone())
+                .or_default()
+                .push(edge.from.clone());
+            *in_degree.entry(edge.to.clone()).or_insert(0) += 1;
+        }
+
+        // 4. Validate output expressions.
+        for (out_name, expr) in &workflow.outputs {
+            if out_name.trim().is_empty() {
+                return Err(SaltError::validation("output binding name cannot be empty"));
+            }
+            engine.compile_check(expr)?;
+        }
+
+        // 5. Kahn's topological sort (preserving authored order for ties).
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for id in step_map.keys() {
+            if in_degree.get(id).copied().unwrap_or(0) == 0 {
+                queue.push_back(id.clone());
+            }
+        }
+
+        let mut ordered_ids = Vec::with_capacity(step_map.len());
+        let mut visited = HashSet::new();
+
+        while let Some(curr) = queue.pop_front() {
+            if !visited.insert(curr.clone()) {
+                continue;
+            }
+            ordered_ids.push(curr.clone());
+
+            if let Some(edges) = outgoing_edges.get(&curr) {
+                for edge in edges {
+                    if let Some(deg) = in_degree.get_mut(&edge.to) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push_back(edge.to.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if ordered_ids.len() != step_map.len() {
+            let stuck: Vec<String> = step_map
+                .keys()
+                .filter(|id| !visited.contains(*id))
+                .cloned()
+                .collect();
+            return Err(SaltError::cycle(format!(
+                "cycle detected involving steps: {}",
+                stuck.join(", ")
+            )));
+        }
+
+        // Emit helpful warning if multiple disconnected roots exist without explicit edges.
+        let root_count = incoming_deps.values().filter(|v| v.is_empty()).count();
+        if workflow.edges.is_empty() && workflow.steps.len() > 1 && root_count > 1 {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                step_id: None,
+                message: "workflow has multiple steps with no explicit edges; steps will execute in authored order".into(),
+            });
+        }
+
+        let ordered_steps = ordered_ids
+            .into_iter()
+            .filter_map(|id| step_map.shift_remove(&id))
+            .collect();
+
+        Ok(Self {
+            id: workflow.id.clone(),
+            name: workflow.name.clone(),
+            version: workflow.version,
+            ordered_steps,
+            outgoing_edges,
+            incoming_deps,
+            inputs: workflow.inputs.clone(),
+            environments: workflow.environments.clone(),
+            outputs: workflow.outputs.clone(),
+            diagnostics,
+        })
+    }
+
+    /// Creates a concrete [`ExecutionPlan`] by binding runtime `inputs` and selecting `env_name`.
+    pub fn plan(
+        self,
+        provided_inputs: &IndexMap<String, Value>,
+        env_name: Option<&str>,
+    ) -> Result<ExecutionPlan> {
+        let mut resolved_inputs = IndexMap::new();
+        for decl in &self.inputs {
+            if let Some(val) = provided_inputs.get(&decl.name) {
+                resolved_inputs.insert(decl.name.clone(), val.clone());
+            } else if let Some(ref default_val) = decl.default {
+                resolved_inputs.insert(decl.name.clone(), default_val.clone());
+            } else if decl.required {
+                return Err(SaltError::validation(format!(
+                    "missing required workflow input `{}`",
+                    decl.name
+                )));
+            }
+        }
+        // Also pass through any extra ad-hoc inputs.
+        for (k, v) in provided_inputs {
+            resolved_inputs.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+
+        let resolved_env = if let Some(name) = env_name {
+            self.environments
+                .get(name)
+                .cloned()
+                .ok_or_else(|| SaltError::config(format!("unknown environment `{name}`")))?
+        } else if let Some(default_env) = self.environments.get("default") {
+            default_env.clone()
+        } else {
+            IndexMap::new()
+        };
+
+        Ok(ExecutionPlan {
+            ir: self,
+            resolved_inputs,
+            resolved_env,
+        })
+    }
+}
+
+fn validate_step_expressions(step: &Step, engine: &dyn ScriptEngine) -> Result<()> {
+    match &step.kind {
+        StepKind::Request(req_step) => {
+            if let Some(ref pre) = req_step.request.pre_script {
+                engine.compile_check(pre)?;
+            }
+            if let Some(ref post) = req_step.request.post_script {
+                engine.compile_check(post)?;
+            }
+        }
+        StepKind::Script(s) => engine.compile_check(&s.code)?,
+        StepKind::Branch(b) => engine.compile_check(&b.condition)?,
+        StepKind::Loop(l) => {
+            if let Some(ref over) = l.over {
+                engine.compile_check(over)?;
+            }
+            if let Some(ref w) = l.while_expr {
+                engine.compile_check(w)?;
+            }
+            if l.over.is_none() && l.while_expr.is_none() {
+                return Err(SaltError::validation(format!(
+                    "loop step `{}` must specify either `over` or `while_expr`",
+                    step.id
+                )));
+            }
+            for child in &l.steps {
+                validate_step_expressions(child, engine)?;
+            }
+        }
+        StepKind::Parallel(p) => {
+            for child in &p.steps {
+                validate_step_expressions(child, engine)?;
+            }
+        }
+        StepKind::WaitFor(w) => engine.compile_check(&w.until)?,
+        StepKind::Delay(_) | StepKind::Assert(_) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use salt_expr::RhaiEngine;
+    use salt_model::{DelayStep, ParamDecl};
+    use serde_json::json;
+
+    fn delay_step(id: &str) -> Step {
+        Step {
+            id: id.into(),
+            name: None,
+            on_error: Default::default(),
+            kind: StepKind::Delay(DelayStep { duration_ms: 1 }),
+        }
+    }
+
+    #[test]
+    fn compile_topologically_sorts_dag() {
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "dag".into(),
+            name: "DAG".into(),
+            version: 1,
+            inputs: vec![ParamDecl {
+                name: "user_id".into(),
+                required: true,
+                default: None,
+            }],
+            environments: IndexMap::new(),
+            steps: vec![delay_step("c"), delay_step("a"), delay_step("b")],
+            edges: vec![
+                Edge {
+                    from: "a".into(),
+                    to: "b".into(),
+                    guard: None,
+                },
+                Edge {
+                    from: "b".into(),
+                    to: "c".into(),
+                    guard: None,
+                },
+            ],
+            outputs: IndexMap::new(),
+        };
+
+        let engine = RhaiEngine::new();
+        let ir = WorkflowIr::compile(&wf, &engine).expect("compile dag");
+        let order: Vec<&str> = ir.ordered_steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c"]);
+
+        let mut inputs = IndexMap::new();
+        inputs.insert("user_id".into(), json!(99));
+        let plan = ir.plan(&inputs, None).expect("plan");
+        assert_eq!(plan.resolved_inputs.get("user_id"), Some(&json!(99)));
+    }
+
+    #[test]
+    fn compile_rejects_cycles() {
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "cyc".into(),
+            name: "Cycle".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![delay_step("a"), delay_step("b")],
+            edges: vec![
+                Edge {
+                    from: "a".into(),
+                    to: "b".into(),
+                    guard: None,
+                },
+                Edge {
+                    from: "b".into(),
+                    to: "a".into(),
+                    guard: None,
+                },
+            ],
+            outputs: IndexMap::new(),
+        };
+
+        let engine = RhaiEngine::new();
+        let err = WorkflowIr::compile(&wf, &engine).expect_err("must detect cycle");
+        assert!(err.to_string().contains("TS-1102"));
+    }
+
+    #[test]
+    fn plan_rejects_missing_required_input() {
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "req_in".into(),
+            name: "Req".into(),
+            version: 1,
+            inputs: vec![ParamDecl {
+                name: "token".into(),
+                required: true,
+                default: None,
+            }],
+            environments: IndexMap::new(),
+            steps: vec![delay_step("a")],
+            edges: vec![],
+            outputs: IndexMap::new(),
+        };
+        let engine = RhaiEngine::new();
+        let ir = WorkflowIr::compile(&wf, &engine).expect("compile");
+        let err = ir.plan(&IndexMap::new(), None).expect_err("missing input");
+        assert!(err.to_string().contains("TS-1101"));
+    }
+}
