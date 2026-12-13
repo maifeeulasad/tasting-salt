@@ -1,0 +1,24 @@
+[package]
+name = "salt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI binary (`salt`) for Tasting Salt API testing and workflow orchestration"
+
+[[bin]]
+name = "salt"
+path = "src/main.rs"
+
+[dependencies]
+salt-error.workspace = true
+salt-model.workspace = true
+salt-expr.workspace = true
+salt-core.workspace = true
+salt-executor.workspace = true
+salt-storage.workspace = true
+salt-runner.workspace = true
+clap.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

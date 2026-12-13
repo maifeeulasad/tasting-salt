@@ -1,0 +1,49 @@
+api_version: salt/v1
+kind: Workflow
+id: signup_e2e
+name: E2E Signup Workflow
+version: 1
+inputs:
+  - name: email
+    required: false
+    default: alice@example.com
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: create_user
+    type: request
+    on_error:
+      policy: retry
+      max: 2
+      backoff_ms: 200
+    request:
+      id: req_create_user
+      method: POST
+      url: "{{ env.base_url }}/post"
+      body:
+        type: json
+        value:
+          email: "{{ inputs.email }}"
+      assertions:
+        - status: 200
+        - jsonpath: $.json.email
+          equals: alice@example.com
+
+  - id: compute_summary
+    type: script
+    code: |
+      vars.created_url = steps.create_user.response.json.url;
+      vars.created_url
+
+  - id: verify_summary
+    type: assert
+    assertions:
+      - expr: vars.created_url != ""
+edges:
+  - from: create_user
+    to: compute_summary
+  - from: compute_summary
+    to: verify_summary
+outputs:
+  endpoint: vars.created_url

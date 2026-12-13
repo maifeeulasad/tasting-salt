@@ -9,6 +9,7 @@ members = [
     "crates/executor",
     "crates/storage",
     "crates/runner",
+    "crates/cli",
 ]
 
 [workspace.package]

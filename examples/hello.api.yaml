@@ -1,0 +1,30 @@
+api_version: salt/v1
+kind: Collection
+name: Hello HTTPBin
+description: Basic smoke collection demonstrating assertions and environment variables.
+environments:
+  default:
+    base_url: https://httpbin.org
+requests:
+  - id: get_uuid
+    name: Fetch UUID
+    method: GET
+    url: "{{ env.base_url }}/uuid"
+    assertions:
+      - status: 200
+      - jsonpath: $.uuid
+        exists: true
+      - latency_ms:
+          lt: 5000
+  - id: post_echo
+    name: Echo JSON
+    method: POST
+    url: "{{ env.base_url }}/post"
+    body:
+      type: json
+      value:
+        previous_uuid: "{{ steps.get_uuid.response.json.uuid }}"
+    assertions:
+      - status: 200
+      - jsonpath: $.json.previous_uuid
+        exists: true
