@@ -1,0 +1,36 @@
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/server.Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      SALT_STATE_DIR: "/data"
+      RUST_LOG: "info"
+    volumes:
+      - salt_data:/data
+    depends_on:
+      - postgres
+      - redis
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: salt
+      POSTGRES_PASSWORD: salt_dev_password
+      POSTGRES_DB: tasting_salt
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+volumes:
+  salt_data:
+  pg_data:

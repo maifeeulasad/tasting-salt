@@ -10,6 +10,7 @@ members = [
     "crates/storage",
     "crates/runner",
     "crates/cli",
+    "crates/server",
 ]
 
 [workspace.package]
@@ -50,6 +51,8 @@ regex = "1"
 
 # HTTP
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
 
 # CLI & Logging
 clap = { version = "4", features = ["derive"] }
