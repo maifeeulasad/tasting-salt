@@ -2,7 +2,7 @@
 
 use reqwest::Url;
 use salt_error::{Result, SaltError};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 
 /// Policy hook invoked before any outbound HTTP request is sent.
 pub trait PolicyEnforcer: Send + Sync {
@@ -64,6 +64,19 @@ impl PolicyEnforcer for SsrfPolicyEnforcer {
                 return Err(SaltError::policy(format!(
                     "blocked private/reserved IP `{ip}`"
                 )));
+            }
+        } else {
+            // Resolve hostname and reject if any returned address is private/reserved.
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            if let Ok(addrs) = (host, port).to_socket_addrs() {
+                for addr in addrs {
+                    if is_disallowed_ip(addr.ip()) {
+                        return Err(SaltError::policy(format!(
+                            "host `{host}` resolved to blocked IP `{}`",
+                            addr.ip()
+                        )));
+                    }
+                }
             }
         }
 
