@@ -1,0 +1,15 @@
+[package]
+name = "salt-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interval/cron schedule dispatcher for Tasting Salt"
+
+[dependencies]
+salt-error.workspace = true
+salt-worker = { path = "../worker" }
+chrono.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
