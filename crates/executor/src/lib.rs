@@ -117,7 +117,18 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
 
     /// Executes a workflow [`ExecutionPlan`] and returns the full [`RunResult`].
     pub async fn execute(&self, plan: &ExecutionPlan) -> Result<RunResult> {
-        let run_id = RunId::new();
+        self.resume_from_events(plan, &[]).await
+    }
+
+    /// Resumes a workflow [`ExecutionPlan`] from a prior [`RunEvent`] log, skipping
+    /// already-completed steps and restoring variables from the latest checkpoint snapshot.
+    pub async fn resume_from_events(
+        &self,
+        plan: &ExecutionPlan,
+        prior_events: &[RunEvent],
+    ) -> Result<RunResult> {
+        let prior_state = salt_model::RunState::fold(prior_events);
+        let run_id = prior_state.run_id.clone().unwrap_or_default();
         let run_start = Instant::now();
         let collector = Arc::new(VecEventSink::new());
         let sink: Arc<dyn EventSink> = Arc::new(CompositeEventSink::new(vec![
@@ -125,17 +136,31 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
             collector.clone(),
         ]));
 
-        sink.emit(&RunEvent::RunStarted {
-            run_id: run_id.clone(),
-            target_name: plan.ir.name.clone(),
-            timestamp: Utc::now(),
-        });
+        if prior_events.is_empty() {
+            sink.emit(&RunEvent::RunStarted {
+                run_id: run_id.clone(),
+                target_name: plan.ir.name.clone(),
+                timestamp: Utc::now(),
+            });
+        }
 
         let mut scope = EvalScope {
             inputs: plan.resolved_inputs.clone(),
             env: plan.resolved_env.clone(),
+            steps: prior_state.completed_steps.clone(),
             ..Default::default()
         };
+        // Restore `vars` from the latest CheckpointReached snapshot if present.
+        for ev in prior_events.iter().rev() {
+            if let RunEvent::CheckpointReached { snapshot, .. } = ev {
+                if let Some(vars_obj) = snapshot.get("vars").and_then(|v| v.as_object()) {
+                    for (k, v) in vars_obj {
+                        scope.vars.insert(k.clone(), v.clone());
+                    }
+                }
+                break;
+            }
+        }
         scope
             .workflow
             .insert("run_id".into(), Value::String(run_id.0.clone()));
@@ -158,6 +183,10 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
         let mut idx = 0usize;
         while idx < plan.ir.ordered_steps.len() {
             let step = &plan.ir.ordered_steps[idx];
+            if prior_state.completed_steps.contains_key(&step.id) {
+                idx += 1;
+                continue;
+            }
             if skipped_steps.contains(&step.id) {
                 idx += 1;
                 continue;
@@ -1136,5 +1165,116 @@ mod tests {
             .await
             .expect("receive webhook");
         assert_eq!(payload["event"], "paid");
+    }
+
+    #[tokio::test]
+    async fn resumes_workflow_from_checkpoint_events() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        // Only enqueue ONE response for `step2` — `step1` must be skipped on resume!
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: r#"{"resumed":true}"#.into(),
+            latency_ms: 5,
+        });
+
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "resume_wf".into(),
+            name: "Resume".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "step1".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Request(RequestStep {
+                        request: RequestSpec {
+                            id: "r1".into(),
+                            name: None,
+                            method: HttpMethod::Get,
+                            url: "https://example.com/1".into(),
+                            headers: IndexMap::new(),
+                            query: IndexMap::new(),
+                            auth: Default::default(),
+                            body: Default::default(),
+                            timeout_ms: None,
+                            pre_script: None,
+                            post_script: None,
+                            assertions: vec![],
+                        },
+                    }),
+                },
+                Step {
+                    id: "step2".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Request(RequestStep {
+                        request: RequestSpec {
+                            id: "r2".into(),
+                            name: None,
+                            method: HttpMethod::Get,
+                            url: "https://example.com/{{vars.next_path}}".into(),
+                            headers: IndexMap::new(),
+                            query: IndexMap::new(),
+                            auth: Default::default(),
+                            body: Default::default(),
+                            timeout_ms: None,
+                            pre_script: None,
+                            post_script: None,
+                            assertions: vec![Assertion::Status { status: 200 }],
+                        },
+                    }),
+                },
+            ],
+            edges: vec![],
+            outputs: IndexMap::new(),
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let run_id = RunId::new();
+        let prior_events = vec![
+            RunEvent::RunStarted {
+                run_id: run_id.clone(),
+                target_name: "Resume".into(),
+                timestamp: Utc::now(),
+            },
+            RunEvent::StepCompleted {
+                run_id: run_id.clone(),
+                step_id: "step1".into(),
+                duration_ms: 10,
+                output: json!({"response": {"status": 200}}),
+                assertions: vec![],
+                timestamp: Utc::now(),
+            },
+            RunEvent::CheckpointReached {
+                run_id,
+                step_id: "cp".into(),
+                label: Some("mid".into()),
+                snapshot: json!({"vars": {"next_path": "step_two"}}),
+                timestamp: Utc::now(),
+            },
+        ];
+
+        let (exec, _) = make_executor(mock.clone());
+        let res = exec
+            .resume_from_events(&plan, &prior_events)
+            .await
+            .expect("resume");
+        assert!(res.is_success());
+        assert_eq!(res.steps.len(), 1);
+        assert_eq!(res.steps[0].step_id, "step2");
+        assert_eq!(
+            mock.recorded_requests()[0].url,
+            "https://example.com/step_two"
+        );
     }
 }
