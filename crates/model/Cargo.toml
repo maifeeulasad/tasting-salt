@@ -1,0 +1,15 @@
+[package]
+name = "salt-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure domain models, serde types, and event-sourced RunState for Tasting Salt"
+
+[dependencies]
+salt-error.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+indexmap.workspace = true
+chrono.workspace = true
+ulid.workspace = true

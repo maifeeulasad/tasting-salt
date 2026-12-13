@@ -1,0 +1,188 @@
+//! Pure Workflow AST types (YAML-authored representation before IR lowering).
+
+use crate::{Assertion, RequestSpec};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Declarative workflow definition authored in YAML (`api_version: salt/v1`, `kind: Workflow`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workflow {
+    #[serde(default = "crate::default_api_version")]
+    pub api_version: String,
+    #[serde(default = "default_workflow_kind")]
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub inputs: Vec<ParamDecl>,
+    #[serde(default)]
+    pub environments: IndexMap<String, IndexMap<String, Value>>,
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub outputs: IndexMap<String, String>,
+}
+
+fn default_workflow_kind() -> String {
+    "Workflow".to_string()
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+/// Typed workflow input parameter declaration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamDecl {
+    pub name: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<Value>,
+}
+
+/// Error-handling policy attached to a workflow step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "policy", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnError {
+    #[default]
+    Fail,
+    Continue,
+    Retry {
+        max: u32,
+        #[serde(default = "default_backoff_ms")]
+        backoff_ms: u64,
+    },
+}
+
+fn default_backoff_ms() -> u64 {
+    250
+}
+
+/// Join semantics for a [`ParallelStep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinPolicy {
+    #[default]
+    All,
+    Any,
+    First,
+}
+
+/// A single node in a [`Workflow`] DAG.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub on_error: OnError,
+    #[serde(flatten)]
+    pub kind: StepKind,
+}
+
+/// Concrete step behavior variant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepKind {
+    Request(RequestStep),
+    Script(ScriptStep),
+    Branch(BranchStep),
+    Loop(LoopStep),
+    Parallel(ParallelStep),
+    Delay(DelayStep),
+    WaitFor(WaitForStep),
+    Assert(AssertStep),
+}
+
+/// Executes an HTTP request and optional assertions/scripts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestStep {
+    pub request: RequestSpec,
+}
+
+/// Executes a sandboxed Rhai script block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStep {
+    pub code: String,
+}
+
+/// Conditional branching step evaluating a Rhai boolean expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchStep {
+    #[serde(rename = "if")]
+    pub condition: String,
+    pub then_step: String,
+    #[serde(default)]
+    pub else_step: Option<String>,
+}
+
+/// Bounded loop over an iterable expression or while condition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopStep {
+    #[serde(default)]
+    pub over: Option<String>,
+    #[serde(default)]
+    pub while_expr: Option<String>,
+    #[serde(default = "default_max_iterations")]
+    pub max_iterations: u32,
+    pub steps: Vec<Step>,
+}
+
+fn default_max_iterations() -> u32 {
+    100
+}
+
+/// Concurrent fan-out step executing child steps under a [`JoinPolicy`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParallelStep {
+    #[serde(default)]
+    pub join: JoinPolicy,
+    pub steps: Vec<Step>,
+}
+
+/// Fixed duration pause step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelayStep {
+    pub duration_ms: u64,
+}
+
+/// Polls an HTTP request until a Rhai condition expression becomes true or timeout expires.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitForStep {
+    pub request: RequestSpec,
+    pub until: String,
+    #[serde(default = "default_poll_interval_ms")]
+    pub interval_ms: u64,
+    #[serde(default = "default_poll_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_poll_interval_ms() -> u64 {
+    500
+}
+
+fn default_poll_timeout_ms() -> u64 {
+    10_000
+}
+
+/// Standalone assertion node evaluating one or more [`Assertion`]s against current context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssertStep {
+    pub assertions: Vec<Assertion>,
+}
+
+/// Directed dependency edge between two steps with an optional Rhai guard expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub guard: Option<String>,
+}
