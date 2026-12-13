@@ -294,4 +294,17 @@ mod tests {
             .expect_err("infinite loop must hit op limit");
         assert!(err.to_string().contains("TS-1202"));
     }
+
+    #[test]
+    fn compile_check_rejects_syntax_errors_and_handles_missing_keys() {
+        let engine = RhaiEngine::new();
+        let err = engine
+            .compile_check("let x = ;")
+            .expect_err("syntax error");
+        assert!(err.to_string().contains("TS-1201"));
+
+        let scope = EvalScope::default();
+        let val = engine.eval_value("env.nonexistent", &scope).expect("missing key");
+        assert_eq!(val, Value::Null);
+    }
 }

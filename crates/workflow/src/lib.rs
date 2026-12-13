@@ -455,4 +455,131 @@ mod tests {
         let err = ir.plan(&IndexMap::new(), None).expect_err("missing input");
         assert!(err.to_string().contains("TS-1101"));
     }
+
+    #[test]
+    fn property_random_dags_preserve_topological_order() {
+        let engine = RhaiEngine::new();
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for trial in 0..25 {
+            let n = 4 + (next_u64() % 10) as usize;
+            let mut steps: Vec<Step> = (0..n).map(|i| delay_step(&format!("s{i}"))).collect();
+            // Shuffle steps deterministically so authored order != topological order.
+            for i in (1..n).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                steps.swap(i, j);
+            }
+
+            let mut edges = Vec::new();
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if (next_u64() % 3) == 0 {
+                        edges.push(Edge {
+                            from: format!("s{i}"),
+                            to: format!("s{j}"),
+                            guard: None,
+                        });
+                    }
+                }
+            }
+
+            let wf = Workflow {
+                api_version: "salt/v1".into(),
+                kind: "Workflow".into(),
+                id: format!("rand_{trial}"),
+                name: "Random DAG".into(),
+                version: 1,
+                inputs: vec![],
+                environments: IndexMap::new(),
+                steps,
+                edges: edges.clone(),
+                outputs: IndexMap::new(),
+            };
+
+            let ir = WorkflowIr::compile(&wf, &engine).expect("acyclic DAG must compile");
+            let pos: HashMap<&str, usize> = ir
+                .ordered_steps
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.id.as_str(), idx))
+                .collect();
+
+            for edge in &edges {
+                assert!(
+                    pos[edge.from.as_str()] < pos[edge.to.as_str()],
+                    "trial {trial}: {} must precede {}",
+                    edge.from,
+                    edge.to
+                );
+            }
+
+            // Golden determinism: compiling twice produces identical IR.
+            let ir2 = WorkflowIr::compile(&wf, &engine).expect("second compile");
+            assert_eq!(ir, ir2);
+        }
+    }
+
+    #[test]
+    fn compile_rejects_excessive_subworkflow_depth_and_bad_goto() {
+        use salt_model::SubWorkflowStep;
+
+        let engine = RhaiEngine::new();
+        let mut bad_goto = delay_step("a");
+        bad_goto.on_error = OnError::Goto {
+            target: "missing".into(),
+        };
+        let wf_goto = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "bad_goto".into(),
+            name: "Bad Goto".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![bad_goto],
+            edges: vec![],
+            outputs: IndexMap::new(),
+        };
+        assert!(WorkflowIr::compile(&wf_goto, &engine).is_err());
+
+        let mut nested = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "leaf".into(),
+            name: "Leaf".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![delay_step("d")],
+            edges: vec![],
+            outputs: IndexMap::new(),
+        };
+        for depth in 0..=MAX_SUBWORKFLOW_DEPTH {
+            nested = Workflow {
+                api_version: "salt/v1".into(),
+                kind: "Workflow".into(),
+                id: format!("lvl_{depth}"),
+                name: "Nested".into(),
+                version: 1,
+                inputs: vec![],
+                environments: IndexMap::new(),
+                steps: vec![Step {
+                    id: "sw".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::SubWorkflow(SubWorkflowStep {
+                        workflow: Box::new(nested),
+                        inputs: IndexMap::new(),
+                    }),
+                }],
+                edges: vec![],
+                outputs: IndexMap::new(),
+            };
+        }
+        assert!(WorkflowIr::compile(&nested, &engine).is_err());
+    }
 }
