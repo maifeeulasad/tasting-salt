@@ -104,6 +104,7 @@ pub enum StepKind {
     Assert(AssertStep),
     Checkpoint(CheckpointStep),
     SubWorkflow(SubWorkflowStep),
+    Webhook(WebhookStep),
 }
 
 /// Executes an HTTP request and optional assertions/scripts.
@@ -172,6 +173,17 @@ pub struct SubWorkflowStep {
     pub workflow: Box<Workflow>,
     #[serde(default)]
     pub inputs: IndexMap<String, String>,
+}
+
+/// Pauses workflow execution until an external HTTP callback hits `/hooks/{run_id}/{step_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookStep {
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_webhook_timeout_ms() -> u64 {
+    30_000
 }
 
 /// Fixed duration pause step.

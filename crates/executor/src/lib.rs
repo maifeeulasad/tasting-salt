@@ -4,6 +4,7 @@ pub mod sink;
 
 pub use sink::{CompositeEventSink, EventSink, RedactingEventSink, StdoutEventSink, VecEventSink};
 
+use async_trait::async_trait;
 use chrono::Utc;
 use indexmap::IndexMap;
 use salt_core::{prepare_request, AssertionEvaluator, HttpExecutor, SecretStore};
@@ -16,9 +17,68 @@ use salt_model::{
 use salt_workflow::{ExecutionPlan, WorkflowIr};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+
+/// Abstraction for delivering external webhook payloads to suspended workflow steps.
+#[async_trait]
+pub trait WebhookBus: Send + Sync {
+    /// Delivers a webhook payload for `(run_id, step_id)`.
+    async fn publish(&self, run_id: &str, step_id: &str, payload: Value);
+
+    /// Waits up to `timeout` for a webhook payload on `(run_id, step_id)`.
+    async fn wait_for(&self, run_id: &str, step_id: &str, timeout: Duration) -> Result<Value>;
+}
+
+/// Thread-safe in-memory [`WebhookBus`] supporting both publish-first and wait-first ordering.
+#[derive(Default)]
+pub struct InMemoryWebhookBus {
+    waiters: Mutex<HashMap<(String, String), oneshot::Sender<Value>>>,
+    buffered: Mutex<HashMap<(String, String), Value>>,
+}
+
+impl InMemoryWebhookBus {
+    /// Creates an empty [`InMemoryWebhookBus`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl WebhookBus for InMemoryWebhookBus {
+    async fn publish(&self, run_id: &str, step_id: &str, payload: Value) {
+        let key = (run_id.to_string(), step_id.to_string());
+        let tx = self.waiters.lock().expect("lock waiters").remove(&key);
+        if let Some(sender) = tx {
+            let _ = sender.send(payload);
+        } else {
+            self.buffered.lock().expect("lock buffered").insert(key, payload);
+        }
+    }
+
+    async fn wait_for(&self, run_id: &str, step_id: &str, timeout: Duration) -> Result<Value> {
+        let key = (run_id.to_string(), step_id.to_string());
+        if let Some(early) = self.buffered.lock().expect("lock buffered").remove(&key) {
+            return Ok(early);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().expect("lock waiters").insert(key.clone(), tx);
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_)) => Err(SaltError::internal("webhook channel closed unexpectedly")),
+            Err(_) => {
+                self.waiters.lock().expect("lock waiters").remove(&key);
+                Err(SaltError::timeout(format!(
+                    "webhook `{step_id}` timed out after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+        }
+    }
+}
 
 /// Executes compiled [`ExecutionPlan`]s against injected trait implementations.
 pub struct WorkflowExecutor<H: HttpExecutor + 'static> {
@@ -27,6 +87,7 @@ pub struct WorkflowExecutor<H: HttpExecutor + 'static> {
     secrets: Arc<dyn SecretStore>,
     assertions: Arc<dyn AssertionEvaluator>,
     sink: Arc<dyn EventSink>,
+    webhooks: Option<Arc<dyn WebhookBus>>,
 }
 
 impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
@@ -44,7 +105,14 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
             secrets,
             assertions,
             sink,
+            webhooks: None,
         }
+    }
+
+    /// Attaches a [`WebhookBus`] for handling [`StepKind::Webhook`] steps.
+    pub fn with_webhooks(mut self, webhooks: Arc<dyn WebhookBus>) -> Self {
+        self.webhooks = Some(webhooks);
+        self
     }
 
     /// Executes a workflow [`ExecutionPlan`] and returns the full [`RunResult`].
@@ -630,6 +698,15 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                 }
                 Ok((json!({ "outputs": child_res.outputs }), vec![], None))
             }
+            StepKind::Webhook(w) => {
+                let bus = self.webhooks.as_ref().ok_or_else(|| {
+                    SaltError::config("webhook step requires a configured WebhookBus")
+                })?;
+                let payload = bus
+                    .wait_for(&run_id.0, &step.id, Duration::from_millis(w.timeout_ms))
+                    .await?;
+                Ok((json!({ "payload": payload }), vec![], None))
+            }
             _ => Err(SaltError::internal("unsupported step kind")),
         }
     }
@@ -1041,5 +1118,23 @@ mod tests {
             .events()
             .iter()
             .any(|e| matches!(e, RunEvent::CheckpointReached { label: Some(l), .. } if l == "mid")));
+    }
+
+    #[tokio::test]
+    async fn webhook_bus_delivers_payload_to_waiting_step() {
+        let bus = Arc::new(InMemoryWebhookBus::new());
+        let bus_clone = bus.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            bus_clone
+                .publish("run_1", "await_hook", json!({"event": "paid"}))
+                .await;
+        });
+
+        let payload = bus
+            .wait_for("run_1", "await_hook", Duration::from_secs(1))
+            .await
+            .expect("receive webhook");
+        assert_eq!(payload["event"], "paid");
     }
 }

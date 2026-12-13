@@ -338,7 +338,10 @@ fn validate_step_expressions(
             WorkflowIr::compile_with_depth(&sw.workflow, engine, depth + 1)?;
         }
         StepKind::WaitFor(w) => engine.compile_check(&w.until)?,
-        StepKind::Delay(_) | StepKind::Assert(_) | StepKind::Checkpoint(_) => {}
+        StepKind::Delay(_)
+        | StepKind::Assert(_)
+        | StepKind::Checkpoint(_)
+        | StepKind::Webhook(_) => {}
         _ => {}
     }
     Ok(())

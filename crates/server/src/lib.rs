@@ -16,7 +16,7 @@ use salt_core::{
     SecretStore,
 };
 use salt_error::SaltError;
-use salt_executor::{EventSink, RedactingEventSink};
+use salt_executor::{EventSink, InMemoryWebhookBus, RedactingEventSink, WebhookBus};
 use salt_expr::{RhaiEngine, ScriptEngine};
 use salt_model::{Collection, RunEvent, RunId, RunResult, Workflow};
 use salt_runner::Runner;
@@ -35,7 +35,7 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     pub engine: Arc<dyn ScriptEngine>,
     pub secrets: Arc<dyn SecretStore>,
     pub channels: RwLock<HashMap<String, broadcast::Sender<RunEvent>>>,
-    pub webhooks: RwLock<HashMap<(String, String), Value>>,
+    pub webhook_bus: Arc<InMemoryWebhookBus>,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -47,7 +47,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             engine: Arc::new(RhaiEngine::new()),
             secrets: Arc::new(EnvSecretStore),
             channels: RwLock::new(HashMap::new()),
-            webhooks: RwLock::new(HashMap::new()),
+            webhook_bus: Arc::new(InMemoryWebhookBus::new()),
         }
     }
 
@@ -264,9 +264,7 @@ async fn receive_webhook<H: HttpExecutor + 'static, S: Storage + 'static>(
     Path((run_id, step_id)): Path<(String, String)>,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    if let Ok(mut guard) = state.webhooks.write() {
-        guard.insert((run_id.clone(), step_id.clone()), payload);
-    }
+    state.webhook_bus.publish(&run_id, &step_id, payload).await;
     (
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "run_id": run_id, "step_id": step_id })),

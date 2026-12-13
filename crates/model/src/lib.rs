@@ -14,7 +14,7 @@ pub use http::{Auth, Body, HttpMethod, PreparedRequest, RawResponse, RequestSpec
 pub use workflow::{
     AssertStep, BranchStep, CheckpointStep, DelayStep, Edge, JoinPolicy, LoopStep, OnError,
     ParallelStep, ParamDecl, RequestStep, ScriptStep, Step, StepKind, SubWorkflowStep,
-    WaitForStep, Workflow,
+    WaitForStep, WebhookStep, Workflow,
 };
 
 use serde::{Deserialize, Serialize};
