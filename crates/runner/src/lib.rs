@@ -275,6 +275,60 @@ impl<H: HttpExecutor + 'static, S: Storage> Runner<H, S> {
     }
 }
 
+/// Renders a [`RunResult`] as a CI-compatible JUnit XML report.
+pub fn to_junit_xml(result: &RunResult) -> String {
+    let total = result.steps.len();
+    let failures = result.steps.iter().filter(|s| !s.passed).count();
+    let total_secs = result.duration_ms as f64 / 1000.0;
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(&format!(
+        "<testsuites>\n  <testsuite name=\"{}\" tests=\"{total}\" failures=\"{failures}\" time=\"{total_secs:.3}\">\n",
+        xml_escape(&result.target_name)
+    ));
+
+    for step in &result.steps {
+        let step_secs = step.duration_ms as f64 / 1000.0;
+        xml.push_str(&format!(
+            "    <testcase name=\"{}\" classname=\"{}\" time=\"{step_secs:.3}\"",
+            xml_escape(&step.step_id),
+            xml_escape(&result.target_name),
+        ));
+        if step.passed {
+            xml.push_str(" />\n");
+        } else {
+            let msg = step
+                .error
+                .clone()
+                .unwrap_or_else(|| {
+                    step.assertions
+                        .iter()
+                        .filter(|a| !a.passed)
+                        .filter_map(|a| a.message.clone())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+            xml.push_str(&format!(
+                ">\n      <failure message=\"{}\" />\n    </testcase>\n",
+                xml_escape(&msg)
+            ));
+        }
+    }
+
+    xml.push_str("  </testsuite>\n</testsuites>\n");
+    xml
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +385,9 @@ requests:
             .await
             .expect("run persisted");
         assert_eq!(loaded.run_id, res.run_id);
+
+        let junit = to_junit_xml(&res);
+        assert!(junit.contains("<testsuite name=\"Smoke\" tests=\"1\" failures=\"0\""));
+        assert!(junit.contains("<testcase name=\"ping\""));
     }
 }

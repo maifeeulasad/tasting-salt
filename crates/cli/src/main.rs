@@ -1,15 +1,16 @@
-//! `salt` CLI binary — validates and executes Tasting Salt collections and workflows.
+//! `salt` CLI binary — validates, executes, and replays Tasting Salt collections and workflows.
 
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use salt_core::{
-    AllowAllPolicy, DefaultAssertionEvaluator, EnvSecretStore, PolicyEnforcer, ReqwestExecutor,
-    SsrfPolicyEnforcer,
+    AllowAllPolicy, DefaultAssertionEvaluator, EnvSecretStore, PolicyEnforcer,
+    RedactingSecretStore, ReplayHttpExecutor, ReqwestExecutor, SecretRedactor, SsrfPolicyEnforcer,
 };
 use salt_error::{ExitCode, Result, SaltError};
-use salt_executor::{EventSink, StdoutEventSink, VecEventSink};
+use salt_executor::{EventSink, RedactingEventSink, StdoutEventSink, VecEventSink};
 use salt_expr::RhaiEngine;
-use salt_runner::Runner;
+use salt_model::RunResult;
+use salt_runner::{to_junit_xml, Runner};
 use salt_storage::FsStorage;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -41,10 +42,38 @@ enum Commands {
         /// Emit full RunResult JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Write a JUnit XML report to the given path.
+        #[arg(long)]
+        junit: Option<PathBuf>,
         /// Print verbose step progress.
         #[arg(long, short = 'v')]
         verbose: bool,
         /// Directory for persisting run history.
+        #[arg(long, default_value = ".salt")]
+        state_dir: PathBuf,
+    },
+    /// Replay a collection or workflow offline using HTTP responses recorded in a RunResult JSON.
+    Replay {
+        /// Path to the YAML file.
+        file: PathBuf,
+        /// Path to the recorded RunResult JSON file (e.g. `.salt/local/runs/<id>.json`).
+        run_file: PathBuf,
+        /// Named environment to activate.
+        #[arg(long, short = 'e')]
+        env: Option<String>,
+        /// JSON object of workflow input parameters.
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        /// Emit full RunResult JSON to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Write a JUnit XML report to the given path.
+        #[arg(long)]
+        junit: Option<PathBuf>,
+        /// Print verbose step progress.
+        #[arg(long, short = 'v')]
+        verbose: bool,
+        /// Directory for persisting replay run history.
         #[arg(long, default_value = ".salt")]
         state_dir: PathBuf,
     },
@@ -100,6 +129,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             inputs,
             strict_ssrf,
             json,
+            junit,
             verbose,
             state_dir,
         } => {
@@ -113,37 +143,103 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 Arc::new(AllowAllPolicy)
             };
-            let sink: Arc<dyn EventSink> = if json {
+            let redactor = Arc::new(SecretRedactor::new());
+            let secrets = Arc::new(RedactingSecretStore::new(
+                Arc::new(EnvSecretStore),
+                redactor.clone(),
+            ));
+            let base_sink: Arc<dyn EventSink> = if json {
                 Arc::new(VecEventSink::new())
             } else {
                 Arc::new(StdoutEventSink { verbose })
             };
+            let sink = Arc::new(RedactingEventSink::new(base_sink, redactor));
 
             let engine = Arc::new(RhaiEngine::new());
             let runner = Runner::new(
                 Arc::new(ReqwestExecutor::new(policy)),
                 Arc::new(FsStorage::new(state_dir)),
                 engine.clone(),
-                Arc::new(EnvSecretStore),
+                secrets,
                 Arc::new(DefaultAssertionEvaluator::new(engine)),
                 sink,
                 "local",
             );
 
             let result = runner.run_yaml(&yaml, env.as_deref(), &parsed_inputs).await?;
-            if json {
-                let rendered = serde_json::to_string_pretty(&result)
-                    .map_err(|e| SaltError::internal(format!("json encode failed: {e}")))?;
-                println!("{rendered}");
-            }
-
-            if result.is_success() {
-                Ok(ExitCode::Success)
+            emit_reports(&result, json, junit.as_deref())?;
+            Ok(if result.is_success() {
+                ExitCode::Success
             } else {
-                Ok(ExitCode::AssertionFailed)
-            }
+                ExitCode::AssertionFailed
+            })
+        }
+        Commands::Replay {
+            file,
+            run_file,
+            env,
+            inputs,
+            json,
+            junit,
+            verbose,
+            state_dir,
+        } => {
+            let yaml = std::fs::read_to_string(&file)
+                .map_err(|e| SaltError::config(format!("failed reading `{}`: {e}", file.display())))?;
+            let run_raw = std::fs::read_to_string(&run_file).map_err(|e| {
+                SaltError::config(format!("failed reading `{}`: {e}", run_file.display()))
+            })?;
+            let recorded: RunResult = serde_json::from_str(&run_raw)
+                .map_err(|e| SaltError::config(format!("invalid RunResult JSON: {e}")))?;
+            let parsed_inputs: IndexMap<String, Value> = serde_json::from_str(&inputs)
+                .map_err(|e| SaltError::config(format!("invalid --inputs JSON: {e}")))?;
+
+            let redactor = Arc::new(SecretRedactor::new());
+            let secrets = Arc::new(RedactingSecretStore::new(
+                Arc::new(EnvSecretStore),
+                redactor.clone(),
+            ));
+            let base_sink: Arc<dyn EventSink> = if json {
+                Arc::new(VecEventSink::new())
+            } else {
+                Arc::new(StdoutEventSink { verbose })
+            };
+            let sink = Arc::new(RedactingEventSink::new(base_sink, redactor));
+
+            let engine = Arc::new(RhaiEngine::new());
+            let runner = Runner::new(
+                Arc::new(ReplayHttpExecutor::from_run_result(&recorded)),
+                Arc::new(FsStorage::new(state_dir)),
+                engine.clone(),
+                secrets,
+                Arc::new(DefaultAssertionEvaluator::new(engine)),
+                sink,
+                "local",
+            );
+
+            let result = runner.run_yaml(&yaml, env.as_deref(), &parsed_inputs).await?;
+            emit_reports(&result, json, junit.as_deref())?;
+            Ok(if result.is_success() {
+                ExitCode::Success
+            } else {
+                ExitCode::AssertionFailed
+            })
         }
     }
+}
+
+fn emit_reports(result: &RunResult, json: bool, junit: Option<&std::path::Path>) -> Result<()> {
+    if json {
+        let rendered = serde_json::to_string_pretty(result)
+            .map_err(|e| SaltError::internal(format!("json encode failed: {e}")))?;
+        println!("{rendered}");
+    }
+    if let Some(path) = junit {
+        let xml = to_junit_xml(result);
+        std::fs::write(path, xml)
+            .map_err(|e| SaltError::storage(format!("failed writing `{}`: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -151,7 +247,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_run_and_validate() {
+    fn cli_parses_run_replay_and_validate() {
         let c1 = Cli::try_parse_from(["salt", "validate", "examples/hello.api.yaml"]).unwrap();
         assert!(matches!(c1.command, Commands::Validate { .. }));
 
@@ -163,8 +259,29 @@ mod tests {
             "dev",
             "--strict-ssrf",
             "--json",
+            "--junit",
+            "report.xml",
         ])
         .unwrap();
-        assert!(matches!(c2.command, Commands::Run { strict_ssrf: true, json: true, .. }));
+        assert!(matches!(
+            c2.command,
+            Commands::Run {
+                strict_ssrf: true,
+                json: true,
+                junit: Some(_),
+                ..
+            }
+        ));
+
+        let c3 = Cli::try_parse_from([
+            "salt",
+            "replay",
+            "examples/hello.api.yaml",
+            "run.json",
+            "--junit",
+            "out.xml",
+        ])
+        .unwrap();
+        assert!(matches!(c3.command, Commands::Replay { .. }));
     }
 }
