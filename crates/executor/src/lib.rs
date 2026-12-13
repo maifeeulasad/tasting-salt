@@ -1,0 +1,790 @@
+//! DAG workflow executor (`salt-executor`) and [`EventSink`] observer abstractions.
+
+pub mod sink;
+
+pub use sink::{CompositeEventSink, EventSink, StdoutEventSink, VecEventSink};
+
+use chrono::Utc;
+use indexmap::IndexMap;
+use salt_core::{prepare_request, AssertionEvaluator, HttpExecutor, SecretStore};
+use salt_error::{Result, SaltError};
+use salt_expr::{EvalScope, ScriptEngine};
+use salt_model::{
+    AssertionOutcome, JoinPolicy, OnError, RawResponse, RequestSpec, RunEvent, RunId, RunResult,
+    RunStatus, Step, StepKind, StepResult,
+};
+use salt_workflow::ExecutionPlan;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+
+/// Executes compiled [`ExecutionPlan`]s against injected trait implementations.
+pub struct WorkflowExecutor<H: HttpExecutor + 'static> {
+    http: Arc<H>,
+    engine: Arc<dyn ScriptEngine>,
+    secrets: Arc<dyn SecretStore>,
+    assertions: Arc<dyn AssertionEvaluator>,
+    sink: Arc<dyn EventSink>,
+}
+
+impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
+    /// Constructs a new [`WorkflowExecutor`] with explicit dependency injection.
+    pub fn new(
+        http: Arc<H>,
+        engine: Arc<dyn ScriptEngine>,
+        secrets: Arc<dyn SecretStore>,
+        assertions: Arc<dyn AssertionEvaluator>,
+        sink: Arc<dyn EventSink>,
+    ) -> Self {
+        Self {
+            http,
+            engine,
+            secrets,
+            assertions,
+            sink,
+        }
+    }
+
+    /// Executes a workflow [`ExecutionPlan`] and returns the full [`RunResult`].
+    pub async fn execute(&self, plan: &ExecutionPlan) -> Result<RunResult> {
+        let run_id = RunId::new();
+        let run_start = Instant::now();
+        let collector = Arc::new(VecEventSink::new());
+        let sink: Arc<dyn EventSink> = Arc::new(CompositeEventSink::new(vec![
+            Arc::clone(&self.sink),
+            collector.clone(),
+        ]));
+
+        sink.emit(&RunEvent::RunStarted {
+            run_id: run_id.clone(),
+            target_name: plan.ir.name.clone(),
+            timestamp: Utc::now(),
+        });
+
+        let mut scope = EvalScope {
+            inputs: plan.resolved_inputs.clone(),
+            env: plan.resolved_env.clone(),
+            ..Default::default()
+        };
+        scope
+            .workflow
+            .insert("run_id".into(), Value::String(run_id.0.clone()));
+        scope
+            .workflow
+            .insert("name".into(), Value::String(plan.ir.name.clone()));
+
+        let mut step_results = Vec::new();
+        let mut skipped_steps: HashSet<String> = HashSet::new();
+        let mut run_failed = false;
+
+        for step in &plan.ir.ordered_steps {
+            if skipped_steps.contains(&step.id) {
+                continue;
+            }
+
+            // Check incoming edge guards: if all incoming edges are false or skipped, skip.
+            if let Some(deps) = plan.ir.incoming_deps.get(&step.id) {
+                if !deps.is_empty() {
+                    let any_dep_active = deps.iter().any(|d| !skipped_steps.contains(d));
+                    if !any_dep_active {
+                        skipped_steps.insert(step.id.clone());
+                        continue;
+                    }
+                    let mut guard_ok = false;
+                    for dep in deps {
+                        if skipped_steps.contains(dep) {
+                            continue;
+                        }
+                        if let Some(edges) = plan.ir.outgoing_edges.get(dep) {
+                            for edge in edges.iter().filter(|e| e.to == step.id) {
+                                let passed = match &edge.guard {
+                                    Some(g) => self.engine.eval_bool(g, &scope).unwrap_or(false),
+                                    None => true,
+                                };
+                                if passed {
+                                    guard_ok = true;
+                                }
+                            }
+                        }
+                    }
+                    if !guard_ok {
+                        skipped_steps.insert(step.id.clone());
+                        continue;
+                    }
+                }
+            }
+
+            let res = self
+                .execute_step_with_policy(&run_id, step, &mut scope, &*sink, &mut skipped_steps)
+                .await;
+
+            match res {
+                Ok(step_res) => {
+                    let passed = step_res.passed;
+                    scope
+                        .steps
+                        .insert(step.id.clone(), step_res.output.clone());
+                    step_results.push(step_res);
+                    if !passed && matches!(step.on_error, OnError::Fail) {
+                        run_failed = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    step_results.push(StepResult {
+                        step_id: step.id.clone(),
+                        passed: false,
+                        attempts: 1,
+                        duration_ms: 0,
+                        output: Value::Null,
+                        assertions: vec![],
+                        error: Some(err.to_string()),
+                        response: None,
+                    });
+                    if !matches!(step.on_error, OnError::Continue) {
+                        run_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut outputs = IndexMap::new();
+        if !run_failed {
+            for (k, expr) in &plan.ir.outputs {
+                if let Ok(val) = self.engine.eval_value(expr, &scope) {
+                    outputs.insert(k.clone(), val);
+                }
+            }
+        }
+
+        let status = if run_failed {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        };
+        let duration_ms = run_start.elapsed().as_millis() as u64;
+
+        sink.emit(&RunEvent::RunCompleted {
+            run_id: run_id.clone(),
+            status,
+            outputs: outputs.clone(),
+            duration_ms,
+            timestamp: Utc::now(),
+        });
+
+        Ok(RunResult {
+            run_id,
+            target_name: plan.ir.name.clone(),
+            status,
+            duration_ms,
+            steps: step_results,
+            outputs,
+            events: collector.events(),
+        })
+    }
+
+    async fn execute_step_with_policy(
+        &self,
+        run_id: &RunId,
+        step: &Step,
+        scope: &mut EvalScope,
+        sink: &dyn EventSink,
+        skipped_steps: &mut HashSet<String>,
+    ) -> Result<StepResult> {
+        let max_attempts = match &step.on_error {
+            OnError::Retry { max, .. } => *max + 1,
+            _ => 1,
+        };
+        let backoff_ms = match &step.on_error {
+            OnError::Retry { backoff_ms, .. } => *backoff_ms,
+            _ => 0,
+        };
+
+        let mut last_err: Option<SaltError> = None;
+
+        for attempt in 1..=max_attempts {
+            sink.emit(&RunEvent::StepStarted {
+                run_id: run_id.clone(),
+                step_id: step.id.clone(),
+                attempt,
+                timestamp: Utc::now(),
+            });
+
+            let start = Instant::now();
+            match self.execute_step_once(step, scope, skipped_steps).await {
+                Ok((output, assertions, response)) => {
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    let all_passed = assertions.iter().all(|a| a.passed);
+
+                    if all_passed {
+                        sink.emit(&RunEvent::StepCompleted {
+                            run_id: run_id.clone(),
+                            step_id: step.id.clone(),
+                            duration_ms,
+                            output: output.clone(),
+                            assertions: assertions.clone(),
+                            timestamp: Utc::now(),
+                        });
+                        return Ok(StepResult {
+                            step_id: step.id.clone(),
+                            passed: true,
+                            attempts: attempt,
+                            duration_ms,
+                            output,
+                            assertions,
+                            error: None,
+                            response,
+                        });
+                    }
+
+                    let fail_msg = assertions
+                        .iter()
+                        .filter(|a| !a.passed)
+                        .filter_map(|a| a.message.clone())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let will_retry = attempt < max_attempts;
+                    sink.emit(&RunEvent::StepFailed {
+                        run_id: run_id.clone(),
+                        step_id: step.id.clone(),
+                        error: fail_msg.clone(),
+                        will_retry,
+                        timestamp: Utc::now(),
+                    });
+
+                    if !will_retry {
+                        return Ok(StepResult {
+                            step_id: step.id.clone(),
+                            passed: false,
+                            attempts: attempt,
+                            duration_ms,
+                            output,
+                            assertions,
+                            error: Some(fail_msg),
+                            response,
+                        });
+                    }
+                    last_err = Some(SaltError::assertion(fail_msg));
+                }
+                Err(e) => {
+                    let will_retry = attempt < max_attempts;
+                    sink.emit(&RunEvent::StepFailed {
+                        run_id: run_id.clone(),
+                        step_id: step.id.clone(),
+                        error: e.to_string(),
+                        will_retry,
+                        timestamp: Utc::now(),
+                    });
+                    last_err = Some(e);
+                    if !will_retry {
+                        break;
+                    }
+                }
+            }
+
+            if backoff_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(backoff_ms * u64::from(attempt))).await;
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| SaltError::internal("step execution failed")))
+    }
+
+    async fn execute_step_once(
+        &self,
+        step: &Step,
+        scope: &mut EvalScope,
+        skipped_steps: &mut HashSet<String>,
+    ) -> Result<(Value, Vec<AssertionOutcome>, Option<RawResponse>)> {
+        match &step.kind {
+            StepKind::Request(req_step) => {
+                self.run_request_spec(&req_step.request, scope).await
+            }
+            StepKind::Script(s) => {
+                let val = self.engine.eval_script(&s.code, scope)?;
+                Ok((val, vec![], None))
+            }
+            StepKind::Branch(b) => {
+                let cond = self.engine.eval_bool(&b.condition, scope)?;
+                if cond {
+                    if let Some(ref else_id) = b.else_step {
+                        skipped_steps.insert(else_id.clone());
+                    }
+                    Ok((json!({"taken": "then", "target": b.then_step}), vec![], None))
+                } else {
+                    skipped_steps.insert(b.then_step.clone());
+                    Ok((json!({"taken": "else", "target": b.else_step}), vec![], None))
+                }
+            }
+            StepKind::Delay(d) => {
+                tokio::time::sleep(Duration::from_millis(d.duration_ms)).await;
+                Ok((json!({"slept_ms": d.duration_ms}), vec![], None))
+            }
+            StepKind::Assert(a) => {
+                let dummy = RawResponse {
+                    status: 200,
+                    headers: IndexMap::new(),
+                    body: String::new(),
+                    latency_ms: 0,
+                };
+                let outcomes: Vec<AssertionOutcome> = a
+                    .assertions
+                    .iter()
+                    .map(|rule| self.assertions.eval(rule, &dummy, scope))
+                    .collect();
+                Ok((json!({"checked": outcomes.len()}), outcomes, None))
+            }
+            StepKind::WaitFor(w) => {
+                let deadline = Instant::now() + Duration::from_millis(w.timeout_ms);
+                loop {
+                    let (out, assertions, resp) = self.run_request_spec(&w.request, scope).await?;
+                    scope.steps.insert(step.id.clone(), out.clone());
+                    if self.engine.eval_bool(&w.until, scope)? {
+                        return Ok((out, assertions, resp));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(SaltError::timeout(format!(
+                            "wait_for step `{}` timed out after {}ms",
+                            step.id, w.timeout_ms
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(w.interval_ms)).await;
+                }
+            }
+            StepKind::Loop(l) => {
+                let mut iterations = Vec::new();
+                if let Some(ref over_expr) = l.over {
+                    let val = self.engine.eval_value(over_expr, scope)?;
+                    let items = val.as_array().ok_or_else(|| {
+                        SaltError::expr_eval(format!(
+                            "loop `over` expression `{over_expr}` must evaluate to an array"
+                        ))
+                    })?;
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx as u32 >= l.max_iterations {
+                            break;
+                        }
+                        scope.loop_ctx = Some(json!({"index": idx, "item": item}));
+                        let mut iter_out = serde_json::Map::new();
+                        for child in &l.steps {
+                            let (out, assertions, _) = Box::pin(self.execute_step_once(
+                                child,
+                                scope,
+                                skipped_steps,
+                            ))
+                            .await?;
+                            if assertions.iter().any(|a| !a.passed) {
+                                return Err(SaltError::assertion(format!(
+                                    "loop child `{}` assertion failed at index {idx}",
+                                    child.id
+                                )));
+                            }
+                            scope.steps.insert(child.id.clone(), out.clone());
+                            iter_out.insert(child.id.clone(), out);
+                        }
+                        iterations.push(Value::Object(iter_out));
+                    }
+                } else if let Some(ref while_expr) = l.while_expr {
+                    let mut idx = 0u32;
+                    while idx < l.max_iterations && self.engine.eval_bool(while_expr, scope)? {
+                        scope.loop_ctx = Some(json!({"index": idx}));
+                        let mut iter_out = serde_json::Map::new();
+                        for child in &l.steps {
+                            let (out, assertions, _) = Box::pin(self.execute_step_once(
+                                child,
+                                scope,
+                                skipped_steps,
+                            ))
+                            .await?;
+                            if assertions.iter().any(|a| !a.passed) {
+                                return Err(SaltError::assertion(format!(
+                                    "loop child `{}` assertion failed at iteration {idx}",
+                                    child.id
+                                )));
+                            }
+                            scope.steps.insert(child.id.clone(), out.clone());
+                            iter_out.insert(child.id.clone(), out);
+                        }
+                        iterations.push(Value::Object(iter_out));
+                        idx += 1;
+                    }
+                }
+                scope.loop_ctx = None;
+                Ok((Value::Array(iterations), vec![], None))
+            }
+            StepKind::Parallel(p) => {
+                let mut set = JoinSet::new();
+                for child in &p.steps {
+                    let child = child.clone();
+                    let child_scope = scope.clone();
+                    let http = Arc::clone(&self.http);
+                    let engine = Arc::clone(&self.engine);
+                    let secrets = Arc::clone(&self.secrets);
+                    let assertions = Arc::clone(&self.assertions);
+
+                    set.spawn(async move {
+                        let res = execute_parallel_leaf(
+                            &child,
+                            child_scope,
+                            &*http,
+                            &*engine,
+                            &*secrets,
+                            &*assertions,
+                        )
+                        .await;
+                        (child.id, res)
+                    });
+                }
+
+                let mut results = serde_json::Map::new();
+                let mut any_ok = false;
+
+                while let Some(joined) = set.join_next().await {
+                    let (cid, res) = joined
+                        .map_err(|e| SaltError::internal(format!("parallel join error: {e}")))?;
+                    match res {
+                        Ok(val) => {
+                            any_ok = true;
+                            results.insert(cid, val);
+                            if p.join == JoinPolicy::First {
+                                set.abort_all();
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if p.join == JoinPolicy::All {
+                                set.abort_all();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+
+                if p.join == JoinPolicy::Any && !any_ok {
+                    return Err(SaltError::assertion(
+                        "all parallel branches failed under JoinPolicy::Any",
+                    ));
+                }
+
+                Ok((Value::Object(results), vec![], None))
+            }
+            _ => Err(SaltError::internal("unsupported step kind")),
+        }
+    }
+
+    async fn run_request_spec(
+        &self,
+        spec: &RequestSpec,
+        scope: &mut EvalScope,
+    ) -> Result<(Value, Vec<AssertionOutcome>, Option<RawResponse>)> {
+        run_request_spec_with(
+            spec,
+            scope,
+            &*self.http,
+            &*self.engine,
+            &*self.secrets,
+            &*self.assertions,
+        )
+        .await
+    }
+}
+
+async fn execute_parallel_leaf<H: HttpExecutor>(
+    step: &Step,
+    mut scope: EvalScope,
+    http: &H,
+    engine: &dyn ScriptEngine,
+    secrets: &dyn SecretStore,
+    assertions: &dyn AssertionEvaluator,
+) -> Result<Value> {
+    match &step.kind {
+        StepKind::Request(req_step) => {
+            let (out, outcomes, _) =
+                run_request_spec_with(&req_step.request, &mut scope, http, engine, secrets, assertions)
+                    .await?;
+            if outcomes.iter().any(|a| !a.passed) {
+                return Err(SaltError::assertion(format!(
+                    "parallel request `{}` assertion failed",
+                    step.id
+                )));
+            }
+            Ok(out)
+        }
+        StepKind::Script(s) => engine.eval_script(&s.code, &mut scope),
+        StepKind::Delay(d) => {
+            tokio::time::sleep(Duration::from_millis(d.duration_ms)).await;
+            Ok(json!({"slept_ms": d.duration_ms}))
+        }
+        _ => Err(SaltError::validation(format!(
+            "step `{}` inside parallel must be Request, Script, or Delay",
+            step.id
+        ))),
+    }
+}
+
+/// Shared helper to execute a single [`RequestSpec`] with pre/post scripts and assertions.
+pub async fn run_request_spec_with<H: HttpExecutor + ?Sized>(
+    spec: &RequestSpec,
+    scope: &mut EvalScope,
+    http: &H,
+    engine: &dyn ScriptEngine,
+    secrets: &dyn SecretStore,
+    assertions: &dyn AssertionEvaluator,
+) -> Result<(Value, Vec<AssertionOutcome>, Option<RawResponse>)> {
+    if let Some(ref pre) = spec.pre_script {
+        engine.eval_script(pre, scope)?;
+    }
+
+    let prepared = prepare_request(spec, scope, engine, secrets)?;
+    let resp = http.execute(&prepared).await?;
+
+    let resp_json = resp.json_or_null();
+    let resp_val = json!({
+        "status": resp.status,
+        "headers": resp.headers,
+        "body": resp.body,
+        "json": resp_json,
+        "latency_ms": resp.latency_ms,
+    });
+    scope.response = Some(resp_val.clone());
+
+    if let Some(ref post) = spec.post_script {
+        engine.eval_script(post, scope)?;
+    }
+
+    let outcomes: Vec<AssertionOutcome> = spec
+        .assertions
+        .iter()
+        .map(|a| assertions.eval(a, &resp, scope))
+        .collect();
+    scope.response = None;
+
+    Ok((json!({ "response": resp_val }), outcomes, Some(resp)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use salt_core::{DefaultAssertionEvaluator, MemorySecretStore, MockHttpExecutor};
+    use salt_expr::RhaiEngine;
+    use salt_model::{
+        Assertion, BranchStep, Edge, HttpMethod, LoopStep, ParallelStep, RequestStep, ScriptStep,
+        Workflow,
+    };
+    use salt_workflow::WorkflowIr;
+
+    fn make_executor(
+        mock: Arc<MockHttpExecutor>,
+    ) -> (WorkflowExecutor<MockHttpExecutor>, Arc<VecEventSink>) {
+        let engine = Arc::new(RhaiEngine::new());
+        let secrets = Arc::new(MemorySecretStore::new());
+        let assertions = Arc::new(DefaultAssertionEvaluator::new(engine.clone()));
+        let sink = Arc::new(VecEventSink::new());
+        let exec = WorkflowExecutor::new(mock, engine, secrets, assertions, sink.clone());
+        (exec, sink)
+    }
+
+    #[tokio::test]
+    async fn executes_request_branch_and_outputs() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: r#"{"active":true,"id":7}"#.into(),
+            latency_ms: 15,
+        });
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: r#"{"welcomed":true}"#.into(),
+            latency_ms: 10,
+        });
+
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "branch_test".into(),
+            name: "Branch Test".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "fetch".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Request(RequestStep {
+                        request: RequestSpec {
+                            id: "r1".into(),
+                            name: None,
+                            method: HttpMethod::Get,
+                            url: "https://api.example.com/me".into(),
+                            headers: IndexMap::new(),
+                            query: IndexMap::new(),
+                            auth: Default::default(),
+                            body: Default::default(),
+                            timeout_ms: None,
+                            pre_script: None,
+                            post_script: None,
+                            assertions: vec![Assertion::Status { status: 200 }],
+                        },
+                    }),
+                },
+                Step {
+                    id: "check".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Branch(BranchStep {
+                        condition: "steps.fetch.response.json.active == true".into(),
+                        then_step: "welcome".into(),
+                        else_step: Some("remind".into()),
+                    }),
+                },
+                Step {
+                    id: "welcome".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Request(RequestStep {
+                        request: RequestSpec {
+                            id: "r2".into(),
+                            name: None,
+                            method: HttpMethod::Post,
+                            url: "https://api.example.com/welcome/{{steps.fetch.response.json.id}}"
+                                .into(),
+                            headers: IndexMap::new(),
+                            query: IndexMap::new(),
+                            auth: Default::default(),
+                            body: Default::default(),
+                            timeout_ms: None,
+                            pre_script: None,
+                            post_script: None,
+                            assertions: vec![Assertion::Status { status: 200 }],
+                        },
+                    }),
+                },
+                Step {
+                    id: "remind".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Script(ScriptStep {
+                        code: "42".into(),
+                    }),
+                },
+            ],
+            edges: vec![
+                Edge {
+                    from: "fetch".into(),
+                    to: "check".into(),
+                    guard: None,
+                },
+                Edge {
+                    from: "check".into(),
+                    to: "welcome".into(),
+                    guard: None,
+                },
+                Edge {
+                    from: "check".into(),
+                    to: "remind".into(),
+                    guard: None,
+                },
+            ],
+            outputs: IndexMap::from([("user_id".into(), "steps.fetch.response.json.id".into())]),
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let (exec, sink) = make_executor(mock.clone());
+        let res = exec.execute(&plan).await.expect("execute");
+
+        assert!(res.is_success());
+        assert_eq!(res.outputs.get("user_id"), Some(&json!(7)));
+        assert_eq!(mock.recorded_requests().len(), 2);
+        assert_eq!(
+            mock.recorded_requests()[1].url,
+            "https://api.example.com/welcome/7"
+        );
+        // `remind` was skipped!
+        assert!(!res.steps.iter().any(|s| s.step_id == "remind"));
+        assert!(sink.events().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn executes_loop_and_parallel_steps() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "loop_par".into(),
+            name: "Loop & Parallel".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "looper".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Loop(LoopStep {
+                        over: Some("[1, 2, 3]".into()),
+                        while_expr: None,
+                        max_iterations: 10,
+                        steps: vec![Step {
+                            id: "double".into(),
+                            name: None,
+                            on_error: OnError::Fail,
+                            kind: StepKind::Script(ScriptStep {
+                                code: "loop_ctx.item * 2".into(),
+                            }),
+                        }],
+                    }),
+                },
+                Step {
+                    id: "fanout".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Parallel(ParallelStep {
+                        join: JoinPolicy::All,
+                        steps: vec![
+                            Step {
+                                id: "p1".into(),
+                                name: None,
+                                on_error: OnError::Fail,
+                                kind: StepKind::Script(ScriptStep {
+                                    code: "10".into(),
+                                }),
+                            },
+                            Step {
+                                id: "p2".into(),
+                                name: None,
+                                on_error: OnError::Fail,
+                                kind: StepKind::Script(ScriptStep {
+                                    code: "20".into(),
+                                }),
+                            },
+                        ],
+                    }),
+                },
+            ],
+            edges: vec![],
+            outputs: IndexMap::new(),
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let (exec, _) = make_executor(mock);
+        let res = exec.execute(&plan).await.expect("execute");
+        assert!(res.is_success());
+        assert_eq!(res.steps.len(), 2);
+    }
+}

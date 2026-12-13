@@ -1,0 +1,19 @@
+[package]
+name = "salt-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DAG workflow executor and EventSink observer abstractions for Tasting Salt"
+
+[dependencies]
+salt-error.workspace = true
+salt-model.workspace = true
+salt-expr.workspace = true
+salt-core.workspace = true
+salt-workflow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
