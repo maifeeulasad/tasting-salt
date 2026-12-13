@@ -58,6 +58,9 @@ pub enum OnError {
         #[serde(default = "default_backoff_ms")]
         backoff_ms: u64,
     },
+    Goto {
+        target: String,
+    },
 }
 
 fn default_backoff_ms() -> u64 {
@@ -99,6 +102,8 @@ pub enum StepKind {
     Delay(DelayStep),
     WaitFor(WaitForStep),
     Assert(AssertStep),
+    Checkpoint(CheckpointStep),
+    SubWorkflow(SubWorkflowStep),
 }
 
 /// Executes an HTTP request and optional assertions/scripts.
@@ -140,11 +145,33 @@ fn default_max_iterations() -> u32 {
 }
 
 /// Concurrent fan-out step executing child steps under a [`JoinPolicy`].
+///
+/// When `count` is specified, spawns `count` virtual workers running `steps` in sequence
+/// with optional `think_time_ms` between steps (useful for load testing).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParallelStep {
     #[serde(default)]
     pub join: JoinPolicy,
+    #[serde(default)]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub think_time_ms: Option<u64>,
     pub steps: Vec<Step>,
+}
+
+/// Persists a deterministic context snapshot mid-workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CheckpointStep {
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Invokes a nested [`Workflow`] with evaluated input bindings (bounded recursion depth).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubWorkflowStep {
+    pub workflow: Box<Workflow>,
+    #[serde(default)]
+    pub inputs: IndexMap<String, String>,
 }
 
 /// Fixed duration pause step.

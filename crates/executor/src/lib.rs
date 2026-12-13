@@ -13,9 +13,9 @@ use salt_model::{
     AssertionOutcome, JoinPolicy, OnError, RawResponse, RequestSpec, RunEvent, RunId, RunResult,
     RunStatus, Step, StepKind, StepResult,
 };
-use salt_workflow::ExecutionPlan;
+use salt_workflow::{ExecutionPlan, WorkflowIr};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -79,8 +79,19 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
         let mut skipped_steps: HashSet<String> = HashSet::new();
         let mut run_failed = false;
 
-        for step in &plan.ir.ordered_steps {
+        let step_index: HashMap<String, usize> = plan
+            .ir
+            .ordered_steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.clone(), i))
+            .collect();
+
+        let mut idx = 0usize;
+        while idx < plan.ir.ordered_steps.len() {
+            let step = &plan.ir.ordered_steps[idx];
             if skipped_steps.contains(&step.id) {
+                idx += 1;
                 continue;
             }
 
@@ -90,6 +101,7 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                     let any_dep_active = deps.iter().any(|d| !skipped_steps.contains(d));
                     if !any_dep_active {
                         skipped_steps.insert(step.id.clone());
+                        idx += 1;
                         continue;
                     }
                     let mut guard_ok = false;
@@ -111,6 +123,7 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                     }
                     if !guard_ok {
                         skipped_steps.insert(step.id.clone());
+                        idx += 1;
                         continue;
                     }
                 }
@@ -127,9 +140,22 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                         .steps
                         .insert(step.id.clone(), step_res.output.clone());
                     step_results.push(step_res);
-                    if !passed && matches!(step.on_error, OnError::Fail) {
-                        run_failed = true;
-                        break;
+                    if !passed {
+                        match &step.on_error {
+                            OnError::Continue => {}
+                            OnError::Goto { target } => {
+                                if let Some(&next_idx) = step_index.get(target) {
+                                    idx = next_idx;
+                                    continue;
+                                }
+                                run_failed = true;
+                                break;
+                            }
+                            _ => {
+                                run_failed = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -143,12 +169,24 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                         error: Some(err.to_string()),
                         response: None,
                     });
-                    if !matches!(step.on_error, OnError::Continue) {
-                        run_failed = true;
-                        break;
+                    match &step.on_error {
+                        OnError::Continue => {}
+                        OnError::Goto { target } => {
+                            if let Some(&next_idx) = step_index.get(target) {
+                                idx = next_idx;
+                                continue;
+                            }
+                            run_failed = true;
+                            break;
+                        }
+                        _ => {
+                            run_failed = true;
+                            break;
+                        }
                     }
                 }
             }
+            idx += 1;
         }
 
         let mut outputs = IndexMap::new();
@@ -214,7 +252,10 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
             });
 
             let start = Instant::now();
-            match self.execute_step_once(step, scope, skipped_steps).await {
+            match self
+                .execute_step_once(run_id, step, scope, sink, skipped_steps)
+                .await
+            {
                 Ok((output, assertions, response)) => {
                     let duration_ms = start.elapsed().as_millis() as u64;
                     let all_passed = assertions.iter().all(|a| a.passed);
@@ -295,8 +336,10 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
 
     async fn execute_step_once(
         &self,
+        run_id: &RunId,
         step: &Step,
         scope: &mut EvalScope,
+        sink: &dyn EventSink,
         skipped_steps: &mut HashSet<String>,
     ) -> Result<(Value, Vec<AssertionOutcome>, Option<RawResponse>)> {
         match &step.kind {
@@ -371,8 +414,10 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                         let mut iter_out = serde_json::Map::new();
                         for child in &l.steps {
                             let (out, assertions, _) = Box::pin(self.execute_step_once(
+                                run_id,
                                 child,
                                 scope,
+                                sink,
                                 skipped_steps,
                             ))
                             .await?;
@@ -394,8 +439,10 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                         let mut iter_out = serde_json::Map::new();
                         for child in &l.steps {
                             let (out, assertions, _) = Box::pin(self.execute_step_once(
+                                run_id,
                                 child,
                                 scope,
+                                sink,
                                 skipped_steps,
                             ))
                             .await?;
@@ -416,6 +463,73 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                 Ok((Value::Array(iterations), vec![], None))
             }
             StepKind::Parallel(p) => {
+                if let Some(worker_count) = p.count {
+                    let mut worker_set = JoinSet::new();
+                    let think_ms = p.think_time_ms.unwrap_or(0);
+                    for worker_idx in 0..worker_count {
+                        let steps = p.steps.clone();
+                        let mut child_scope = scope.clone();
+                        child_scope.loop_ctx = Some(json!({"worker": worker_idx}));
+                        let http = Arc::clone(&self.http);
+                        let engine = Arc::clone(&self.engine);
+                        let secrets = Arc::clone(&self.secrets);
+                        let assertions = Arc::clone(&self.assertions);
+
+                        worker_set.spawn(async move {
+                            let mut worker_out = serde_json::Map::new();
+                            for (step_idx, child) in steps.iter().enumerate() {
+                                if step_idx > 0 && think_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(think_ms)).await;
+                                }
+                                let val = execute_parallel_leaf(
+                                    child,
+                                    child_scope.clone(),
+                                    &*http,
+                                    &*engine,
+                                    &*secrets,
+                                    &*assertions,
+                                )
+                                .await?;
+                                child_scope.steps.insert(child.id.clone(), val.clone());
+                                worker_out.insert(child.id.clone(), val);
+                            }
+                            Ok::<(String, Value), SaltError>((
+                                format!("worker_{worker_idx}"),
+                                Value::Object(worker_out),
+                            ))
+                        });
+                    }
+
+                    let mut results = serde_json::Map::new();
+                    let mut any_ok = false;
+                    while let Some(joined) = worker_set.join_next().await {
+                        let res = joined
+                            .map_err(|e| SaltError::internal(format!("parallel join error: {e}")))?;
+                        match res {
+                            Ok((wid, val)) => {
+                                any_ok = true;
+                                results.insert(wid, val);
+                                if p.join == JoinPolicy::First {
+                                    worker_set.abort_all();
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                if p.join == JoinPolicy::All {
+                                    worker_set.abort_all();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    if p.join == JoinPolicy::Any && !any_ok {
+                        return Err(SaltError::assertion(
+                            "all parallel workers failed under JoinPolicy::Any",
+                        ));
+                    }
+                    return Ok((Value::Object(results), vec![], None));
+                }
+
                 let mut set = JoinSet::new();
                 for child in &p.steps {
                     let child = child.clone();
@@ -470,6 +584,51 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                 }
 
                 Ok((Value::Object(results), vec![], None))
+            }
+            StepKind::Checkpoint(cp) => {
+                let snapshot = json!({
+                    "vars": scope.vars,
+                    "steps": scope.steps,
+                });
+                sink.emit(&RunEvent::CheckpointReached {
+                    run_id: run_id.clone(),
+                    step_id: step.id.clone(),
+                    label: cp.label.clone(),
+                    snapshot: snapshot.clone(),
+                    timestamp: Utc::now(),
+                });
+                Ok((
+                    json!({"checkpoint": cp.label.clone().unwrap_or_else(|| step.id.clone())}),
+                    vec![],
+                    None,
+                ))
+            }
+            StepKind::SubWorkflow(sw) => {
+                let mut sub_inputs = IndexMap::new();
+                for (k, expr) in &sw.inputs {
+                    sub_inputs.insert(k.clone(), self.engine.eval_value(expr, scope)?);
+                }
+                let ir = WorkflowIr::compile(&sw.workflow, &*self.engine)?;
+                let mut plan = ir.plan(&sub_inputs, None)?;
+                // Inherit parent environment variables when child does not override them.
+                for (k, v) in &scope.env {
+                    plan.resolved_env.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                let child_exec = WorkflowExecutor::new(
+                    Arc::clone(&self.http),
+                    Arc::clone(&self.engine),
+                    Arc::clone(&self.secrets),
+                    Arc::clone(&self.assertions),
+                    Arc::new(VecEventSink::new()),
+                );
+                let child_res = Box::pin(child_exec.execute(&plan)).await?;
+                if !child_res.is_success() {
+                    return Err(SaltError::assertion(format!(
+                        "sub-workflow `{}` failed",
+                        sw.workflow.id
+                    )));
+                }
+                Ok((json!({ "outputs": child_res.outputs }), vec![], None))
             }
             _ => Err(SaltError::internal("unsupported step kind")),
         }
@@ -751,6 +910,8 @@ mod tests {
                     on_error: OnError::Fail,
                     kind: StepKind::Parallel(ParallelStep {
                         join: JoinPolicy::All,
+                        count: None,
+                        think_time_ms: None,
                         steps: vec![
                             Step {
                                 id: "p1".into(),
@@ -786,5 +947,99 @@ mod tests {
         let res = exec.execute(&plan).await.expect("execute");
         assert!(res.is_success());
         assert_eq!(res.steps.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn executes_checkpoint_subworkflow_and_parallel_count() {
+        use salt_model::{CheckpointStep, ParamDecl, SubWorkflowStep};
+
+        let mock = Arc::new(MockHttpExecutor::new());
+        let child_wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "child".into(),
+            name: "Child".into(),
+            version: 1,
+            inputs: vec![ParamDecl {
+                name: "x".into(),
+                required: true,
+                default: None,
+            }],
+            environments: IndexMap::new(),
+            steps: vec![Step {
+                id: "double".into(),
+                name: None,
+                on_error: OnError::Fail,
+                kind: StepKind::Script(ScriptStep {
+                    code: "inputs.x * 2".into(),
+                }),
+            }],
+            edges: vec![],
+            outputs: IndexMap::from([("val".into(), "steps.double".into())]),
+        };
+
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "parent".into(),
+            name: "Parent".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "sub".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::SubWorkflow(SubWorkflowStep {
+                        workflow: Box::new(child_wf),
+                        inputs: IndexMap::from([("x".into(), "21".into())]),
+                    }),
+                },
+                Step {
+                    id: "cp".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Checkpoint(CheckpointStep {
+                        label: Some("mid".into()),
+                    }),
+                },
+                Step {
+                    id: "load".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    kind: StepKind::Parallel(ParallelStep {
+                        join: JoinPolicy::All,
+                        count: Some(3),
+                        think_time_ms: Some(1),
+                        steps: vec![Step {
+                            id: "ping".into(),
+                            name: None,
+                            on_error: OnError::Fail,
+                            kind: StepKind::Script(ScriptStep {
+                                code: "loop_ctx.worker + 1".into(),
+                            }),
+                        }],
+                    }),
+                },
+            ],
+            edges: vec![],
+            outputs: IndexMap::from([("sub_val".into(), "steps.sub.outputs.val".into())]),
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let (exec, sink) = make_executor(mock);
+        let res = exec.execute(&plan).await.expect("execute");
+        assert!(res.is_success());
+        assert_eq!(res.outputs.get("sub_val"), Some(&json!(42)));
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, RunEvent::CheckpointReached { label: Some(l), .. } if l == "mid")));
     }
 }

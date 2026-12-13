@@ -12,8 +12,9 @@ pub use collection::{Assertion, AssertionOutcome, Collection, Environment, Laten
 pub use event::{RunEvent, RunId, RunResult, RunState, RunStatus, StepResult};
 pub use http::{Auth, Body, HttpMethod, PreparedRequest, RawResponse, RequestSpec};
 pub use workflow::{
-    AssertStep, BranchStep, DelayStep, Edge, JoinPolicy, LoopStep, OnError, ParallelStep,
-    ParamDecl, RequestStep, ScriptStep, Step, StepKind, WaitForStep, Workflow,
+    AssertStep, BranchStep, CheckpointStep, DelayStep, Edge, JoinPolicy, LoopStep, OnError,
+    ParallelStep, ParamDecl, RequestStep, ScriptStep, Step, StepKind, SubWorkflowStep,
+    WaitForStep, Workflow,
 };
 
 use serde::{Deserialize, Serialize};

@@ -7,7 +7,7 @@
 use indexmap::IndexMap;
 use salt_error::{Result, SaltError};
 use salt_expr::ScriptEngine;
-use salt_model::{Edge, Step, StepKind, Workflow};
+use salt_model::{Edge, OnError, Step, StepKind, Workflow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,9 +58,25 @@ pub struct ExecutionPlan {
     pub resolved_env: IndexMap<String, Value>,
 }
 
+/// Maximum allowed nesting depth for `SubWorkflow` steps.
+pub const MAX_SUBWORKFLOW_DEPTH: usize = 5;
+
 impl WorkflowIr {
     /// Validates and lowers a [`Workflow`] AST into a topologically sorted [`WorkflowIr`].
     pub fn compile(workflow: &Workflow, engine: &dyn ScriptEngine) -> Result<Self> {
+        Self::compile_with_depth(workflow, engine, 0)
+    }
+
+    fn compile_with_depth(
+        workflow: &Workflow,
+        engine: &dyn ScriptEngine,
+        depth: usize,
+    ) -> Result<Self> {
+        if depth > MAX_SUBWORKFLOW_DEPTH {
+            return Err(SaltError::validation(format!(
+                "sub-workflow nesting depth exceeds maximum ({MAX_SUBWORKFLOW_DEPTH})"
+            )));
+        }
         let mut diagnostics = Vec::new();
         let mut step_map: IndexMap<String, Step> = IndexMap::new();
 
@@ -79,12 +95,20 @@ impl WorkflowIr {
                     step.id
                 )));
             }
-            validate_step_expressions(step, engine)?;
+            validate_step_expressions(step, engine, depth)?;
             step_map.insert(step.id.clone(), step.clone());
         }
 
-        // 2. Validate branch targets exist.
+        // 2. Validate branch and goto targets exist.
         for step in &workflow.steps {
+            if let OnError::Goto { target } = &step.on_error {
+                if !step_map.contains_key(target) {
+                    return Err(SaltError::validation(format!(
+                        "step `{}` on_error.goto references unknown target `{}`",
+                        step.id, target
+                    )));
+                }
+            }
             if let StepKind::Branch(b) = &step.kind {
                 if !step_map.contains_key(&b.then_step) {
                     return Err(SaltError::validation(format!(
@@ -269,7 +293,11 @@ impl WorkflowIr {
     }
 }
 
-fn validate_step_expressions(step: &Step, engine: &dyn ScriptEngine) -> Result<()> {
+fn validate_step_expressions(
+    step: &Step,
+    engine: &dyn ScriptEngine,
+    depth: usize,
+) -> Result<()> {
     match &step.kind {
         StepKind::Request(req_step) => {
             if let Some(ref pre) = req_step.request.pre_script {
@@ -295,16 +323,22 @@ fn validate_step_expressions(step: &Step, engine: &dyn ScriptEngine) -> Result<(
                 )));
             }
             for child in &l.steps {
-                validate_step_expressions(child, engine)?;
+                validate_step_expressions(child, engine, depth)?;
             }
         }
         StepKind::Parallel(p) => {
             for child in &p.steps {
-                validate_step_expressions(child, engine)?;
+                validate_step_expressions(child, engine, depth)?;
             }
         }
+        StepKind::SubWorkflow(sw) => {
+            for expr in sw.inputs.values() {
+                engine.compile_check(expr)?;
+            }
+            WorkflowIr::compile_with_depth(&sw.workflow, engine, depth + 1)?;
+        }
         StepKind::WaitFor(w) => engine.compile_check(&w.until)?,
-        StepKind::Delay(_) | StepKind::Assert(_) => {}
+        StepKind::Delay(_) | StepKind::Assert(_) | StepKind::Checkpoint(_) => {}
         _ => {}
     }
     Ok(())

@@ -73,6 +73,13 @@ pub enum RunEvent {
         will_retry: bool,
         timestamp: DateTime<Utc>,
     },
+    CheckpointReached {
+        run_id: RunId,
+        step_id: String,
+        label: Option<String>,
+        snapshot: Value,
+        timestamp: DateTime<Utc>,
+    },
     RunCompleted {
         run_id: RunId,
         status: RunStatus,
@@ -153,6 +160,7 @@ impl RunState {
                     self.failed_steps.insert(step_id.clone(), error.clone());
                 }
             }
+            RunEvent::CheckpointReached { .. } => {}
             RunEvent::RunCompleted {
                 status,
                 outputs,
