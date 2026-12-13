@@ -1,0 +1,10 @@
+[package]
+name = "salt-error"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Structured error types, error codes, and CLI exit codes for Tasting Salt"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

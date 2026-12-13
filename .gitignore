@@ -1,3 +1,6 @@
 # agents artifacts
 /agents/*.md
 
+# Rust build artifacts
+/target/
+Cargo.lock
