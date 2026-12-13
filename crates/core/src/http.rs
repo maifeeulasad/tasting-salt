@@ -192,3 +192,44 @@ impl HttpExecutor for MockHttpExecutor {
             })
     }
 }
+
+/// Offline [`HttpExecutor`] that replays recorded [`RawResponse`]s from a prior run.
+pub struct ReplayHttpExecutor {
+    responses: Mutex<VecDeque<RawResponse>>,
+}
+
+impl ReplayHttpExecutor {
+    /// Constructs a [`ReplayHttpExecutor`] from an ordered list of recorded responses.
+    pub fn from_responses(responses: Vec<RawResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into_iter().collect()),
+        }
+    }
+
+    /// Extracts recorded HTTP responses from a saved [`salt_model::RunResult`].
+    pub fn from_run_result(result: &salt_model::RunResult) -> Self {
+        let responses = result
+            .steps
+            .iter()
+            .filter_map(|s| s.response.clone())
+            .collect();
+        Self::from_responses(responses)
+    }
+}
+
+#[async_trait]
+impl HttpExecutor for ReplayHttpExecutor {
+    async fn execute(&self, req: &PreparedRequest) -> Result<RawResponse> {
+        self.responses
+            .lock()
+            .expect("lock replay responses")
+            .pop_front()
+            .ok_or_else(|| {
+                SaltError::internal(format!(
+                    "replay log exhausted before request `{}` {}",
+                    req.method.as_str(),
+                    req.url
+                ))
+            })
+    }
+}

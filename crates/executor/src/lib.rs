@@ -2,7 +2,7 @@
 
 pub mod sink;
 
-pub use sink::{CompositeEventSink, EventSink, StdoutEventSink, VecEventSink};
+pub use sink::{CompositeEventSink, EventSink, RedactingEventSink, StdoutEventSink, VecEventSink};
 
 use chrono::Utc;
 use indexmap::IndexMap;
