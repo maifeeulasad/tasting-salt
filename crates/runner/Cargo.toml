@@ -1,0 +1,22 @@
+[package]
+name = "salt-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Collection and Workflow runner facade for Tasting Salt"
+
+[dependencies]
+salt-error.workspace = true
+salt-model.workspace = true
+salt-expr.workspace = true
+salt-core.workspace = true
+salt-workflow.workspace = true
+salt-executor.workspace = true
+salt-storage.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

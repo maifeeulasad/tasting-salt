@@ -1,0 +1,335 @@
+//! Unified orchestration facade (`salt-runner`) for running Collections and Workflows.
+
+use chrono::Utc;
+use indexmap::IndexMap;
+use salt_core::{AssertionEvaluator, HttpExecutor, SecretStore};
+use salt_error::{Result, SaltError};
+use salt_executor::{
+    run_request_spec_with, CompositeEventSink, EventSink, VecEventSink, WorkflowExecutor,
+};
+use salt_expr::{EvalScope, ScriptEngine};
+use salt_model::{Collection, RunEvent, RunId, RunResult, RunStatus, StepResult, Workflow};
+use salt_storage::Storage;
+use salt_workflow::WorkflowIr;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Parsed YAML artifact kind.
+#[derive(Debug, Clone)]
+pub enum Artifact {
+    Collection(Collection),
+    Workflow(Workflow),
+}
+
+/// Parses a YAML string into either a [`Collection`] or a [`Workflow`].
+pub fn parse_artifact_yaml(yaml: &str) -> Result<Artifact> {
+    let raw: serde_yaml::Value =
+        serde_yaml::from_str(yaml).map_err(|e| SaltError::config(format!("YAML parse error: {e}")))?;
+
+    let kind = raw.get("kind").and_then(|v| v.as_str());
+    let is_workflow = match kind {
+        Some("Workflow") => true,
+        Some("Collection") => false,
+        _ => raw.get("steps").is_some(),
+    };
+
+    if is_workflow {
+        let wf: Workflow =
+            serde_yaml::from_str(yaml).map_err(|e| SaltError::config(format!("Workflow schema error: {e}")))?;
+        Ok(Artifact::Workflow(wf))
+    } else {
+        let col: Collection =
+            serde_yaml::from_str(yaml).map_err(|e| SaltError::config(format!("Collection schema error: {e}")))?;
+        Ok(Artifact::Collection(col))
+    }
+}
+
+/// Unified facade executing Collections and Workflows with identical core semantics.
+pub struct Runner<H: HttpExecutor + 'static, S: Storage> {
+    http: Arc<H>,
+    storage: Arc<S>,
+    engine: Arc<dyn ScriptEngine>,
+    secrets: Arc<dyn SecretStore>,
+    assertions: Arc<dyn AssertionEvaluator>,
+    sink: Arc<dyn EventSink>,
+    workspace_id: String,
+}
+
+impl<H: HttpExecutor + 'static, S: Storage> Runner<H, S> {
+    /// Constructs a new [`Runner`] for `workspace_id`.
+    pub fn new(
+        http: Arc<H>,
+        storage: Arc<S>,
+        engine: Arc<dyn ScriptEngine>,
+        secrets: Arc<dyn SecretStore>,
+        assertions: Arc<dyn AssertionEvaluator>,
+        sink: Arc<dyn EventSink>,
+        workspace_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            http,
+            storage,
+            engine,
+            secrets,
+            assertions,
+            sink,
+            workspace_id: workspace_id.into(),
+        }
+    }
+
+    /// Validates a YAML artifact without executing any HTTP calls.
+    pub fn validate_yaml(&self, yaml: &str) -> Result<Vec<String>> {
+        match parse_artifact_yaml(yaml)? {
+            Artifact::Collection(col) => {
+                if col.requests.is_empty() {
+                    return Err(SaltError::validation("collection has no requests"));
+                }
+                for req in &col.requests {
+                    if let Some(ref pre) = req.pre_script {
+                        self.engine.compile_check(pre)?;
+                    }
+                    if let Some(ref post) = req.post_script {
+                        self.engine.compile_check(post)?;
+                    }
+                }
+                Ok(vec![])
+            }
+            Artifact::Workflow(wf) => {
+                let ir = WorkflowIr::compile(&wf, &*self.engine)?;
+                Ok(ir.diagnostics.into_iter().map(|d| d.message).collect())
+            }
+        }
+    }
+
+    /// Runs a YAML artifact (Collection or Workflow), persists the [`RunResult`], and returns it.
+    pub async fn run_yaml(
+        &self,
+        yaml: &str,
+        env_name: Option<&str>,
+        inputs: &IndexMap<String, Value>,
+    ) -> Result<RunResult> {
+        let result = match parse_artifact_yaml(yaml)? {
+            Artifact::Collection(col) => self.run_collection(&col, env_name).await?,
+            Artifact::Workflow(wf) => self.run_workflow(&wf, env_name, inputs).await?,
+        };
+        self.storage.save_run(&self.workspace_id, &result).await?;
+        Ok(result)
+    }
+
+    /// Executes a [`Collection`] sequentially, preserving `vars` across requests.
+    pub async fn run_collection(
+        &self,
+        col: &Collection,
+        env_name: Option<&str>,
+    ) -> Result<RunResult> {
+        let run_id = RunId::new();
+        let start = Instant::now();
+        let collector = Arc::new(VecEventSink::new());
+        let sink: Arc<dyn EventSink> = Arc::new(CompositeEventSink::new(vec![
+            Arc::clone(&self.sink),
+            collector.clone(),
+        ]));
+
+        sink.emit(&RunEvent::RunStarted {
+            run_id: run_id.clone(),
+            target_name: col.name.clone(),
+            timestamp: Utc::now(),
+        });
+
+        let mut env = if let Some(name) = env_name {
+            col.environments
+                .get(name)
+                .cloned()
+                .ok_or_else(|| SaltError::config(format!("unknown environment `{name}`")))?
+        } else if let Some(default_env) = col.environments.get("default") {
+            default_env.clone()
+        } else {
+            IndexMap::new()
+        };
+
+        if let Some(ref base) = col.base_url {
+            env.entry("base_url".into())
+                .or_insert_with(|| Value::String(base.clone()));
+        }
+
+        let mut scope = EvalScope {
+            env,
+            ..Default::default()
+        };
+
+        let mut step_results = Vec::with_capacity(col.requests.len());
+        let mut any_failed = false;
+
+        for req in &col.requests {
+            sink.emit(&RunEvent::StepStarted {
+                run_id: run_id.clone(),
+                step_id: req.id.clone(),
+                attempt: 1,
+                timestamp: Utc::now(),
+            });
+
+            let step_start = Instant::now();
+            match run_request_spec_with(
+                req,
+                &mut scope,
+                &*self.http,
+                &*self.engine,
+                &*self.secrets,
+                &*self.assertions,
+            )
+            .await
+            {
+                Ok((output, outcomes, resp)) => {
+                    let duration_ms = step_start.elapsed().as_millis() as u64;
+                    let passed = outcomes.iter().all(|a| a.passed);
+                    if !passed {
+                        any_failed = true;
+                    }
+                    scope.steps.insert(req.id.clone(), output.clone());
+                    sink.emit(&RunEvent::StepCompleted {
+                        run_id: run_id.clone(),
+                        step_id: req.id.clone(),
+                        duration_ms,
+                        output: output.clone(),
+                        assertions: outcomes.clone(),
+                        timestamp: Utc::now(),
+                    });
+                    step_results.push(StepResult {
+                        step_id: req.id.clone(),
+                        passed,
+                        attempts: 1,
+                        duration_ms,
+                        output,
+                        assertions: outcomes,
+                        error: None,
+                        response: resp,
+                    });
+                }
+                Err(e) => {
+                    any_failed = true;
+                    sink.emit(&RunEvent::StepFailed {
+                        run_id: run_id.clone(),
+                        step_id: req.id.clone(),
+                        error: e.to_string(),
+                        will_retry: false,
+                        timestamp: Utc::now(),
+                    });
+                    step_results.push(StepResult {
+                        step_id: req.id.clone(),
+                        passed: false,
+                        attempts: 1,
+                        duration_ms: step_start.elapsed().as_millis() as u64,
+                        output: Value::Null,
+                        assertions: vec![],
+                        error: Some(e.to_string()),
+                        response: None,
+                    });
+                }
+            }
+        }
+
+        let status = if any_failed {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        };
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        sink.emit(&RunEvent::RunCompleted {
+            run_id: run_id.clone(),
+            status,
+            outputs: IndexMap::new(),
+            duration_ms,
+            timestamp: Utc::now(),
+        });
+
+        Ok(RunResult {
+            run_id,
+            target_name: col.name.clone(),
+            status,
+            duration_ms,
+            steps: step_results,
+            outputs: IndexMap::new(),
+            events: collector.events(),
+        })
+    }
+
+    /// Compiles and executes a [`Workflow`].
+    pub async fn run_workflow(
+        &self,
+        wf: &Workflow,
+        env_name: Option<&str>,
+        inputs: &IndexMap<String, Value>,
+    ) -> Result<RunResult> {
+        let ir = WorkflowIr::compile(wf, &*self.engine)?;
+        let plan = ir.plan(inputs, env_name)?;
+        let executor = WorkflowExecutor::new(
+            Arc::clone(&self.http),
+            Arc::clone(&self.engine),
+            Arc::clone(&self.secrets),
+            Arc::clone(&self.assertions),
+            Arc::clone(&self.sink),
+        );
+        executor.execute(&plan).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use salt_core::{DefaultAssertionEvaluator, MemorySecretStore, MockHttpExecutor};
+    use salt_expr::RhaiEngine;
+    use salt_model::RawResponse;
+    use salt_storage::InMemoryStorage;
+
+    #[tokio::test]
+    async fn runner_auto_detects_collection_and_persists_run() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: r#"{"ok":true}"#.into(),
+            latency_ms: 5,
+        });
+
+        let storage = Arc::new(InMemoryStorage::new());
+        let engine = Arc::new(RhaiEngine::new());
+        let runner = Runner::new(
+            mock,
+            storage.clone(),
+            engine.clone(),
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(DefaultAssertionEvaluator::new(engine)),
+            Arc::new(VecEventSink::new()),
+            "default",
+        );
+
+        let yaml = r#"
+api_version: salt/v1
+kind: Collection
+name: Smoke
+base_url: https://api.example.com
+requests:
+  - id: ping
+    method: GET
+    url: "{{env.base_url}}/ping"
+    assertions:
+      - status: 200
+      - jsonpath: $.ok
+        equals: true
+"#;
+
+        let res = runner
+            .run_yaml(yaml, None, &IndexMap::new())
+            .await
+            .expect("run_yaml");
+        assert!(res.is_success());
+
+        let loaded = storage
+            .load_run("default", &res.run_id)
+            .await
+            .expect("run persisted");
+        assert_eq!(loaded.run_id, res.run_id);
+    }
+}
