@@ -1,0 +1,194 @@
+//! Async HTTP execution trait, `reqwest` implementation, and deterministic mock.
+
+use crate::policy::{AllowAllPolicy, PolicyEnforcer};
+use async_trait::async_trait;
+use indexmap::IndexMap;
+use reqwest::Method;
+use salt_error::{Result, SaltError};
+use salt_model::{Auth, Body, HttpMethod, PreparedRequest, RawResponse};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Abstraction over outbound HTTP transport so tests can swap in [`MockHttpExecutor`].
+#[async_trait]
+pub trait HttpExecutor: Send + Sync {
+    /// Executes a [`PreparedRequest`] and returns a [`RawResponse`].
+    async fn execute(&self, req: &PreparedRequest) -> Result<RawResponse>;
+}
+
+/// Production [`HttpExecutor`] backed by `reqwest::Client` and a [`PolicyEnforcer`].
+pub struct ReqwestExecutor {
+    client: reqwest::Client,
+    policy: Arc<dyn PolicyEnforcer>,
+}
+
+impl Default for ReqwestExecutor {
+    fn default() -> Self {
+        Self::new(Arc::new(AllowAllPolicy))
+    }
+}
+
+impl ReqwestExecutor {
+    /// Constructs a new [`ReqwestExecutor`] enforcing `policy` on every request.
+    pub fn new(policy: Arc<dyn PolicyEnforcer>) -> Self {
+        let client = reqwest::Client::builder()
+            .user_agent("tasting-salt/0.1")
+            .build()
+            .expect("reqwest client builds");
+        Self { client, policy }
+    }
+}
+
+#[async_trait]
+impl HttpExecutor for ReqwestExecutor {
+    async fn execute(&self, req: &PreparedRequest) -> Result<RawResponse> {
+        self.policy.check_egress(&req.url)?;
+
+        let method = match req.method {
+            HttpMethod::Get => Method::GET,
+            HttpMethod::Post => Method::POST,
+            HttpMethod::Put => Method::PUT,
+            HttpMethod::Patch => Method::PATCH,
+            HttpMethod::Delete => Method::DELETE,
+            HttpMethod::Head => Method::HEAD,
+            HttpMethod::Options => Method::OPTIONS,
+        };
+
+        let mut builder = self
+            .client
+            .request(method, &req.url)
+            .timeout(Duration::from_millis(req.timeout_ms));
+
+        for (k, v) in &req.headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+
+        if !req.query.is_empty() {
+            let pairs: Vec<(&str, &str)> = req
+                .query
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            builder = builder.query(&pairs);
+        }
+
+        match &req.auth {
+            Auth::None => {}
+            Auth::Basic { username, password } => {
+                builder = builder.basic_auth(username, Some(password));
+            }
+            Auth::Bearer { token } => {
+                builder = builder.bearer_auth(token);
+            }
+            Auth::ApiKey {
+                key,
+                value,
+                in_query,
+            } => {
+                if *in_query {
+                    builder = builder.query(&[(key.as_str(), value.as_str())]);
+                } else {
+                    builder = builder.header(key.as_str(), value.as_str());
+                }
+            }
+            _ => {}
+        }
+
+        builder = match &req.body {
+            Body::None => builder,
+            Body::Json(val) => builder.json(val),
+            Body::Form(form) => builder.form(form),
+            Body::Raw(raw) => builder.body(raw.clone()),
+            _ => builder,
+        };
+
+        let start = Instant::now();
+        let resp = builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                SaltError::timeout(format!("request to `{}` timed out: {e}", req.url))
+            } else {
+                SaltError::network(format!("request to `{}` failed: {e}", req.url))
+            }
+        })?;
+
+        let status = resp.status().as_u16();
+        let mut headers = IndexMap::new();
+        for (name, val) in resp.headers() {
+            if let Ok(s) = val.to_str() {
+                headers.insert(name.as_str().to_ascii_lowercase(), s.to_string());
+            }
+        }
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| SaltError::network(format!("failed reading response body: {e}")))?;
+        let latency_ms = start.elapsed().as_millis() as u64;
+
+        Ok(RawResponse {
+            status,
+            headers,
+            body,
+            latency_ms,
+        })
+    }
+}
+
+/// Deterministic FIFO mock [`HttpExecutor`] for unit & integration tests.
+#[derive(Default)]
+pub struct MockHttpExecutor {
+    responses: Mutex<VecDeque<Result<RawResponse>>>,
+    recorded_requests: Mutex<Vec<PreparedRequest>>,
+}
+
+impl MockHttpExecutor {
+    /// Creates an empty [`MockHttpExecutor`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueues a [`RawResponse`] to be returned on the next `execute` call.
+    pub fn push_response(&self, resp: RawResponse) {
+        self.responses
+            .lock()
+            .expect("lock responses")
+            .push_back(Ok(resp));
+    }
+
+    /// Enqueues an error to be returned on the next `execute` call.
+    pub fn push_error(&self, err: SaltError) {
+        self.responses
+            .lock()
+            .expect("lock responses")
+            .push_back(Err(err));
+    }
+
+    /// Returns all [`PreparedRequest`]s observed so far.
+    pub fn recorded_requests(&self) -> Vec<PreparedRequest> {
+        self.recorded_requests
+            .lock()
+            .expect("lock recorded")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl HttpExecutor for MockHttpExecutor {
+    async fn execute(&self, req: &PreparedRequest) -> Result<RawResponse> {
+        self.recorded_requests
+            .lock()
+            .expect("lock recorded")
+            .push(req.clone());
+
+        self.responses
+            .lock()
+            .expect("lock responses")
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(SaltError::internal(
+                    "MockHttpExecutor queue exhausted (no response enqueued)",
+                ))
+            })
+    }
+}
