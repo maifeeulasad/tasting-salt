@@ -1,7 +1,11 @@
 //! Persistence abstractions (`salt-storage`): [`Storage`] trait, [`FsStorage`], and [`InMemoryStorage`].
 //!
 //! All methods are scoped by `workspace_id` so local CLI and multi-tenant cloud backends
-//! share an identical trait contract.
+//! share an identical trait contract. Enable the `postgres` feature to pull in
+//! [`postgres::PostgresStorage`] for hosted deployments.
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
 
 use async_trait::async_trait;
 use salt_error::{Result, SaltError};

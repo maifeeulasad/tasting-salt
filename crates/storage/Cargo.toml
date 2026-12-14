@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Storage trait, FsStorage (YAML/JSON), and InMemoryStorage for Tasting Salt"
 
+[features]
+default = []
+postgres = ["dep:sqlx", "dep:sha2"]
+
 [dependencies]
 salt-error.workspace = true
 salt-model.workspace = true
@@ -12,3 +16,5 @@ async-trait.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
+sqlx = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
