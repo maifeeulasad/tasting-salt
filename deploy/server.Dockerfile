@@ -6,7 +6,7 @@
 # backend. The default build stays FS-only so the image works without a
 # Postgres connection.
 
-ARG RUST_VERSION=1.83
+ARG RUST_VERSION=1.90
 ARG DEBIAN_RELEASE=bookworm
 ARG FEATURES=""
 
