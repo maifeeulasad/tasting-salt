@@ -3,6 +3,8 @@
 //! Exposes workspace-scoped collection/workflow authoring, run triggering,
 //! live SSE event streaming, and ephemeral webhook reception.
 
+pub mod auth;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -122,9 +124,21 @@ pub struct TriggerRunResponse {
     pub status: salt_model::RunStatus,
 }
 
-/// Builds the Axum [`Router`] for `salt-server`.
+/// Builds the Axum [`Router`] for `salt-server` with no authentication.
 pub fn build_router<H: HttpExecutor + 'static, S: Storage + 'static>(
     state: Arc<AppState<H, S>>,
+) -> Router {
+    build_router_with_auth(state, auth::ApiKeys::default())
+}
+
+/// Builds the Axum [`Router`] with an [`auth::ApiKeys`] middleware layer.
+///
+/// When `keys` is empty, requests pass through unchanged. When populated,
+/// every route except `/health` requires `Authorization: Bearer <key>` or
+/// `X-Api-Key: <key>`.
+pub fn build_router_with_auth<H: HttpExecutor + 'static, S: Storage + 'static>(
+    state: Arc<AppState<H, S>>,
+    keys: auth::ApiKeys,
 ) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -151,6 +165,10 @@ pub fn build_router<H: HttpExecutor + 'static, S: Storage + 'static>(
         )
         .route("/api/v1/runs/{run_id}/events", get(stream_run_events::<H, S>))
         .route("/hooks/{run_id}/{step_id}", post(receive_webhook::<H, S>))
+        .layer(axum::middleware::from_fn_with_state(
+            keys,
+            auth::require_api_key,
+        ))
         .with_state(state)
 }
 
@@ -314,5 +332,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_without_key() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        let storage = Arc::new(InMemoryStorage::new());
+        let keys = auth::ApiKeys::from_env_string("secret-123");
+        let app = build_router_with_auth(Arc::new(AppState::new(mock, storage)), keys);
+
+        // /health is always reachable
+        let h = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+
+        // trigger without key → 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // bad key → 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/runs")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", "wrong")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // correct Bearer → passes auth (payload is bad JSON → 4xx from handler, not 401)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer secret-123")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
