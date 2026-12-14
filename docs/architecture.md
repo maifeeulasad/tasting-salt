@@ -33,10 +33,51 @@ Tasting Salt is a Rust-based API testing and lightweight workflow orchestration 
 
 ## 2. Crate Dependency Graph (Strictly Acyclic)
 
+```mermaid
+graph TD
+    classDef binary fill:#fde68a,stroke:#a16207,color:#000
+    classDef pure fill:#bbf7d0,stroke:#166534,color:#000
+    classDef io fill:#bfdbfe,stroke:#1e40af,color:#000
+
+    cli[salt-cli]:::binary
+    server[salt-server]:::binary
+    worker[salt-worker]:::binary
+    scheduler[salt-scheduler]:::binary
+
+    runner[salt-runner]:::io
+    executor[salt-executor]:::io
+    core[salt-core]:::io
+    storage[salt-storage]:::io
+
+    workflow[salt-workflow]:::pure
+    expr[salt-expr]:::pure
+    model[salt-model]:::pure
+    error[salt-error]:::pure
+
+    cli --> runner
+    server --> runner
+    worker --> runner
+    scheduler --> worker
+
+    runner --> executor
+    runner --> storage
+    executor --> workflow
+    executor --> core
+    workflow --> expr
+    core --> expr
+    storage --> model
+    expr --> error
+    model --> error
+```
+
+Legend — **green** = pure (no I/O, no `tokio`); **blue** = I/O-capable library crates; **yellow** = binaries. The strict lower layer (`error → model → expr → {core, workflow}`) stays `tokio`-free, so validation and IR lowering happen before any HTTP call.
+
+Text version of the same graph for environments without a mermaid renderer:
+
 ```text
 salt-cli (binary: `salt`)
  └── salt-runner (unified Collection + Workflow facade)
-      ├── salt-storage (Storage trait: FsStorage, InMemoryStorage)
+      ├── salt-storage (Storage trait: FsStorage, InMemoryStorage, PostgresStorage)
       ├── salt-executor (DAG WorkflowExecutor + EventSink)
       │    ├── salt-workflow (pure AST -> IR -> ExecutionPlan compiler)
       │    ├── salt-core (HttpExecutor, PolicyEnforcer, SecretStore, Assertions)
