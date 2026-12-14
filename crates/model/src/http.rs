@@ -64,6 +64,20 @@ pub enum Body {
     Json(Value),
     Form(IndexMap<String, String>),
     Raw(String),
+    /// GraphQL request. Serialized on the wire as
+    /// `{"query": ..., "variables": ..., "operationName": ...}` with
+    /// `Content-Type: application/json`.
+    Graphql(GraphqlBody),
+}
+
+/// Payload of a [`Body::Graphql`] request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphqlBody {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "operationName")]
+    pub operation_name: Option<String>,
 }
 
 /// Author-facing HTTP request specification (may contain `{{ expr }}` templates).

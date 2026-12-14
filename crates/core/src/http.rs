@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use reqwest::Method;
 use salt_error::{Result, SaltError};
-use salt_model::{Auth, Body, HttpMethod, PreparedRequest, RawResponse};
+use salt_model::{Auth, Body, GraphqlBody, HttpMethod, PreparedRequest, RawResponse};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +100,7 @@ impl HttpExecutor for ReqwestExecutor {
             Body::Json(val) => builder.json(val),
             Body::Form(form) => builder.form(form),
             Body::Raw(raw) => builder.body(raw.clone()),
+            Body::Graphql(gql) => builder.json(&graphql_payload(gql)),
             _ => builder,
         };
 
@@ -133,6 +134,21 @@ impl HttpExecutor for ReqwestExecutor {
             latency_ms,
         })
     }
+}
+
+/// Serializes a [`GraphqlBody`] into the on-wire JSON shape, omitting
+/// `variables` and `operationName` when unset so servers that reject unknown
+/// fields (or treat `null` as a legitimate value) stay happy.
+fn graphql_payload(gql: &GraphqlBody) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("query".into(), serde_json::Value::String(gql.query.clone()));
+    if let Some(vars) = &gql.variables {
+        obj.insert("variables".into(), vars.clone());
+    }
+    if let Some(op) = &gql.operation_name {
+        obj.insert("operationName".into(), serde_json::Value::String(op.clone()));
+    }
+    serde_json::Value::Object(obj)
 }
 
 /// Deterministic FIFO mock [`HttpExecutor`] for unit & integration tests.
@@ -231,5 +247,36 @@ impl HttpExecutor for ReplayHttpExecutor {
                     req.url
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod graphql_tests {
+    use super::*;
+
+    #[test]
+    fn graphql_payload_shape_matches_spec() {
+        let gql = GraphqlBody {
+            query: "query Q { me { id } }".into(),
+            variables: Some(serde_json::json!({"x": 1})),
+            operation_name: Some("Q".into()),
+        };
+        let v = graphql_payload(&gql);
+        assert_eq!(v["query"], "query Q { me { id } }");
+        assert_eq!(v["variables"], serde_json::json!({"x": 1}));
+        assert_eq!(v["operationName"], "Q");
+    }
+
+    #[test]
+    fn graphql_payload_omits_unset_fields() {
+        let gql = GraphqlBody {
+            query: "{ ping }".into(),
+            variables: None,
+            operation_name: None,
+        };
+        let v = graphql_payload(&gql);
+        let obj = v.as_object().unwrap();
+        assert!(!obj.contains_key("variables"));
+        assert!(!obj.contains_key("operationName"));
     }
 }
