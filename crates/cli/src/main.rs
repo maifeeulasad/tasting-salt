@@ -82,6 +82,17 @@ enum Commands {
         /// Path to the YAML file.
         file: PathBuf,
     },
+    /// Export a workflow YAML file as a mermaid flowchart (prints to stdout or `--out`).
+    Mermaid {
+        /// Path to the workflow (.wf.yaml) file.
+        file: PathBuf,
+        /// Write the diagram to this path instead of stdout.
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Wrap the output in a ```mermaid Markdown fence.
+        #[arg(long)]
+        fenced: bool,
+    },
 }
 
 #[tokio::main]
@@ -225,6 +236,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 ExitCode::AssertionFailed
             })
         }
+        Commands::Mermaid { file, out, fenced } => {
+            let yaml = std::fs::read_to_string(&file)
+                .map_err(|e| SaltError::config(format!("failed reading `{}`: {e}", file.display())))?;
+            let wf: salt_model::Workflow = serde_yaml::from_str(&yaml)
+                .map_err(|e| SaltError::config(format!("parse workflow: {e}")))?;
+            let mut diagram = salt_workflow::to_mermaid(&wf);
+            if fenced {
+                diagram = format!("```mermaid\n{diagram}```\n");
+            }
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &diagram).map_err(|e| {
+                        SaltError::storage(format!("write `{}`: {e}", path.display()))
+                    })?;
+                    eprintln!("✓ wrote mermaid diagram to {}", path.display());
+                }
+                None => print!("{diagram}"),
+            }
+            Ok(ExitCode::Success)
+        }
     }
 }
 
@@ -283,5 +314,23 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(c3.command, Commands::Replay { .. }));
+
+        let c4 = Cli::try_parse_from([
+            "salt",
+            "mermaid",
+            "examples/signup_e2e.wf.yaml",
+            "--out",
+            "signup.mmd",
+            "--fenced",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c4.command,
+            Commands::Mermaid {
+                out: Some(_),
+                fenced: true,
+                ..
+            }
+        ));
     }
 }
