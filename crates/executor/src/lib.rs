@@ -881,6 +881,7 @@ mod tests {
                     id: "fetch".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Request(RequestStep {
                         request: RequestSpec {
                             id: "r1".into(),
@@ -902,6 +903,7 @@ mod tests {
                     id: "check".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Branch(BranchStep {
                         condition: "steps.fetch.response.json.active == true".into(),
                         then_step: "welcome".into(),
@@ -912,6 +914,7 @@ mod tests {
                     id: "welcome".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Request(RequestStep {
                         request: RequestSpec {
                             id: "r2".into(),
@@ -934,6 +937,7 @@ mod tests {
                     id: "remind".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Script(ScriptStep {
                         code: "42".into(),
                     }),
@@ -957,6 +961,7 @@ mod tests {
                 },
             ],
             outputs: IndexMap::from([("user_id".into(), "steps.fetch.response.json.id".into())]),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();
@@ -996,6 +1001,7 @@ mod tests {
                     id: "looper".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Loop(LoopStep {
                         over: Some("[1, 2, 3]".into()),
                         while_expr: None,
@@ -1004,6 +1010,7 @@ mod tests {
                             id: "double".into(),
                             name: None,
                             on_error: OnError::Fail,
+                            timeout_ms: None,
                             kind: StepKind::Script(ScriptStep {
                                 code: "loop_ctx.item * 2".into(),
                             }),
@@ -1014,6 +1021,7 @@ mod tests {
                     id: "fanout".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Parallel(ParallelStep {
                         join: JoinPolicy::All,
                         count: None,
@@ -1023,6 +1031,7 @@ mod tests {
                                 id: "p1".into(),
                                 name: None,
                                 on_error: OnError::Fail,
+                                timeout_ms: None,
                                 kind: StepKind::Script(ScriptStep {
                                     code: "10".into(),
                                 }),
@@ -1031,6 +1040,7 @@ mod tests {
                                 id: "p2".into(),
                                 name: None,
                                 on_error: OnError::Fail,
+                                timeout_ms: None,
                                 kind: StepKind::Script(ScriptStep {
                                     code: "20".into(),
                                 }),
@@ -1041,6 +1051,7 @@ mod tests {
             ],
             edges: vec![],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();
@@ -1076,12 +1087,14 @@ mod tests {
                 id: "double".into(),
                 name: None,
                 on_error: OnError::Fail,
+                timeout_ms: None,
                 kind: StepKind::Script(ScriptStep {
                     code: "inputs.x * 2".into(),
                 }),
             }],
             edges: vec![],
             outputs: IndexMap::from([("val".into(), "steps.double".into())]),
+            budget_ms: None,
         };
 
         let wf = Workflow {
@@ -1097,6 +1110,7 @@ mod tests {
                     id: "sub".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::SubWorkflow(SubWorkflowStep {
                         workflow: Box::new(child_wf),
                         inputs: IndexMap::from([("x".into(), "21".into())]),
@@ -1106,6 +1120,7 @@ mod tests {
                     id: "cp".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Checkpoint(CheckpointStep {
                         label: Some("mid".into()),
                     }),
@@ -1114,6 +1129,7 @@ mod tests {
                     id: "load".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Parallel(ParallelStep {
                         join: JoinPolicy::All,
                         count: Some(3),
@@ -1122,6 +1138,7 @@ mod tests {
                             id: "ping".into(),
                             name: None,
                             on_error: OnError::Fail,
+                            timeout_ms: None,
                             kind: StepKind::Script(ScriptStep {
                                 code: "loop_ctx.worker + 1".into(),
                             }),
@@ -1131,6 +1148,7 @@ mod tests {
             ],
             edges: vec![],
             outputs: IndexMap::from([("sub_val".into(), "steps.sub.outputs.val".into())]),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();
@@ -1191,6 +1209,7 @@ mod tests {
                     id: "step1".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Request(RequestStep {
                         request: RequestSpec {
                             id: "r1".into(),
@@ -1212,6 +1231,7 @@ mod tests {
                     id: "step2".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::Request(RequestStep {
                         request: RequestSpec {
                             id: "r2".into(),
@@ -1232,6 +1252,7 @@ mod tests {
             ],
             edges: vec![],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();

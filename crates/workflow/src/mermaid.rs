@@ -253,6 +253,7 @@ mod tests {
             id: id.into(),
             name: None,
             on_error: Default::default(),
+            timeout_ms: None,
             kind: ty,
         }
     }
@@ -289,6 +290,7 @@ mod tests {
             steps: vec![],
             edges: vec![],
             outputs: Default::default(),
+            budget_ms: None,
         };
         let m = to_mermaid(&wf);
         assert!(m.contains("flowchart TD"));
@@ -316,6 +318,7 @@ mod tests {
                 guard: None,
             }],
             outputs: Default::default(),
+            budget_ms: None,
         };
         let m = to_mermaid(&wf);
         assert!(m.contains("sa["));
@@ -351,6 +354,7 @@ mod tests {
             ],
             edges: vec![],
             outputs: Default::default(),
+            budget_ms: None,
         };
         let m = to_mermaid(&wf);
         assert!(m.contains("spick{\""));

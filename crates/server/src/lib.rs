@@ -457,6 +457,7 @@ mod tests {
             steps: vec![],
             edges: vec![],
             outputs: Default::default(),
+            budget_ms: None,
         };
         storage.save_workflow("acme", &wf).await.unwrap();
 

@@ -49,6 +49,9 @@ pub struct WorkflowIr {
     pub environments: IndexMap<String, IndexMap<String, Value>>,
     /// Output expression bindings (`name -> rhai expr`).
     pub outputs: IndexMap<String, String>,
+    /// Workflow-level wall-clock budget in milliseconds (`None` = unbounded).
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
     /// Non-fatal compiler warnings.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -249,6 +252,7 @@ impl WorkflowIr {
             inputs: workflow.inputs.clone(),
             environments: workflow.environments.clone(),
             outputs: workflow.outputs.clone(),
+            budget_ms: workflow.budget_ms,
             diagnostics,
         })
     }
@@ -362,6 +366,7 @@ mod tests {
             id: id.into(),
             name: None,
             on_error: Default::default(),
+            timeout_ms: None,
             kind: StepKind::Delay(DelayStep { duration_ms: 1 }),
         }
     }
@@ -394,6 +399,7 @@ mod tests {
                 },
             ],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();
@@ -431,6 +437,7 @@ mod tests {
                 },
             ],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
 
         let engine = RhaiEngine::new();
@@ -455,6 +462,7 @@ mod tests {
             steps: vec![delay_step("a")],
             edges: vec![],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
         let engine = RhaiEngine::new();
         let ir = WorkflowIr::compile(&wf, &engine).expect("compile");
@@ -504,6 +512,7 @@ mod tests {
                 steps,
                 edges: edges.clone(),
                 outputs: IndexMap::new(),
+                budget_ms: None,
             };
 
             let ir = WorkflowIr::compile(&wf, &engine).expect("acyclic DAG must compile");
@@ -549,6 +558,7 @@ mod tests {
             steps: vec![bad_goto],
             edges: vec![],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
         assert!(WorkflowIr::compile(&wf_goto, &engine).is_err());
 
@@ -563,6 +573,7 @@ mod tests {
             steps: vec![delay_step("d")],
             edges: vec![],
             outputs: IndexMap::new(),
+            budget_ms: None,
         };
         for depth in 0..=MAX_SUBWORKFLOW_DEPTH {
             nested = Workflow {
@@ -577,6 +588,7 @@ mod tests {
                     id: "sw".into(),
                     name: None,
                     on_error: OnError::Fail,
+                    timeout_ms: None,
                     kind: StepKind::SubWorkflow(SubWorkflowStep {
                         workflow: Box::new(nested),
                         inputs: IndexMap::new(),
@@ -584,6 +596,7 @@ mod tests {
                 }],
                 edges: vec![],
                 outputs: IndexMap::new(),
+                budget_ms: None,
             };
         }
         assert!(WorkflowIr::compile(&nested, &engine).is_err());

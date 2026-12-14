@@ -25,6 +25,11 @@ pub struct Workflow {
     pub edges: Vec<Edge>,
     #[serde(default)]
     pub outputs: IndexMap<String, String>,
+    /// Wall-clock budget for a single run, in milliseconds. `None` (the default)
+    /// means unbounded. When exceeded the run is aborted with a timeout error
+    /// and status [`crate::RunStatus::Failed`].
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
 }
 
 fn default_workflow_kind() -> String {
@@ -85,6 +90,11 @@ pub struct Step {
     pub name: Option<String>,
     #[serde(default)]
     pub on_error: OnError,
+    /// Maximum wall-clock duration for a single attempt of this step, in milliseconds.
+    /// `None` means use the step's own default timeout (if any) or unbounded.
+    /// A timed-out attempt participates in retry policy exactly like any other error.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     #[serde(flatten)]
     pub kind: StepKind,
 }
