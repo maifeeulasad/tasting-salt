@@ -9,7 +9,7 @@ use base64::Engine;
 use salt_model::{
     Auth, Body, GraphqlBody, HttpMethod, MultipartField, PreparedRequest, RawResponse,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,21 @@ pub trait HttpExecutor: Send + Sync {
 pub struct ReqwestExecutor {
     client: reqwest::Client,
     policy: Arc<dyn PolicyEnforcer>,
+    oauth_cache: Mutex<HashMap<OauthKey, OauthToken>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OauthKey {
+    token_url: String,
+    client_id: String,
+    scope: Option<String>,
+    audience: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OauthToken {
+    access_token: String,
+    expires_at: Instant,
 }
 
 impl Default for ReqwestExecutor {
@@ -39,7 +54,88 @@ impl ReqwestExecutor {
             .user_agent("tasting-salt/0.1")
             .build()
             .expect("reqwest client builds");
-        Self { client, policy }
+        Self {
+            client,
+            policy,
+            oauth_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Fetches an OAuth2 client-credentials token, caching it by key until a
+    /// 60-second safety margin before its reported expiry.
+    async fn oauth_client_credentials(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        client_secret: &str,
+        scope: Option<&str>,
+        audience: Option<&str>,
+    ) -> Result<String> {
+        let key = OauthKey {
+            token_url: token_url.to_string(),
+            client_id: client_id.to_string(),
+            scope: scope.map(str::to_string),
+            audience: audience.map(str::to_string),
+        };
+        if let Ok(guard) = self.oauth_cache.lock() {
+            if let Some(tok) = guard.get(&key) {
+                if tok.expires_at > Instant::now() {
+                    return Ok(tok.access_token.clone());
+                }
+            }
+        }
+        // Token-fetch requests are also egress — enforce the policy on them.
+        self.policy.check_egress(token_url)?;
+
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+        ];
+        if let Some(s) = scope {
+            form.push(("scope", s));
+        }
+        if let Some(a) = audience {
+            form.push(("audience", a));
+        }
+        let resp = self
+            .client
+            .post(token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| SaltError::network(format!("oauth2 token fetch to `{token_url}` failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| SaltError::network(format!("oauth2 read body: {e}")))?;
+        if !(200..=299).contains(&status) {
+            return Err(SaltError::network(format!(
+                "oauth2 token fetch `{token_url}` returned {status}: {body}"
+            )));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| SaltError::network(format!("oauth2 decode token body: {e}")))?;
+        let access_token = parsed
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SaltError::network("oauth2 response missing `access_token`"))?
+            .to_string();
+        let expires_in = parsed.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(300);
+        // 60s safety margin so a request in flight doesn't race the expiry.
+        let margin = expires_in.saturating_sub(60).max(30);
+        let expires_at = Instant::now() + Duration::from_secs(margin);
+        if let Ok(mut guard) = self.oauth_cache.lock() {
+            guard.insert(
+                key,
+                OauthToken {
+                    access_token: access_token.clone(),
+                    expires_at,
+                },
+            );
+        }
+        Ok(access_token)
     }
 }
 
@@ -94,6 +190,24 @@ impl HttpExecutor for ReqwestExecutor {
                 } else {
                     builder = builder.header(key.as_str(), value.as_str());
                 }
+            }
+            Auth::OAuth2ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+                scope,
+                audience,
+            } => {
+                let token = self
+                    .oauth_client_credentials(
+                        token_url,
+                        client_id,
+                        client_secret,
+                        scope.as_deref(),
+                        audience.as_deref(),
+                    )
+                    .await?;
+                builder = builder.bearer_auth(token);
             }
             _ => {}
         }
@@ -357,5 +471,51 @@ mod multipart_tests {
         }];
         let err = build_multipart(&fields).unwrap_err();
         assert!(err.to_string().contains("content_type"), "got {err}");
+    }
+}
+
+#[cfg(test)]
+mod oauth_tests {
+    use super::*;
+
+    #[test]
+    fn cache_returns_fresh_token_within_expiry() {
+        let exec = ReqwestExecutor::new(Arc::new(AllowAllPolicy));
+        let key = OauthKey {
+            token_url: "https://example.test/token".into(),
+            client_id: "cid".into(),
+            scope: None,
+            audience: None,
+        };
+        let token = OauthToken {
+            access_token: "abc".into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        exec.oauth_cache.lock().unwrap().insert(key.clone(), token);
+        // Lookup hits the cache — expiration in the future keeps it valid.
+        let got = exec.oauth_cache.lock().unwrap().get(&key).unwrap().clone();
+        assert_eq!(got.access_token, "abc");
+        assert!(got.expires_at > Instant::now());
+    }
+
+    #[test]
+    fn cache_entries_are_scoped_by_client_scope_and_audience() {
+        let base = OauthKey {
+            token_url: "https://example.test/token".into(),
+            client_id: "cid".into(),
+            scope: None,
+            audience: None,
+        };
+        let with_scope = OauthKey {
+            scope: Some("read".into()),
+            ..base.clone()
+        };
+        let with_aud = OauthKey {
+            audience: Some("api://foo".into()),
+            ..base.clone()
+        };
+        assert_ne!(base, with_scope);
+        assert_ne!(base, with_aud);
+        assert_ne!(with_scope, with_aud);
     }
 }

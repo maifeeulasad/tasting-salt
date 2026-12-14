@@ -52,6 +52,21 @@ pub enum Auth {
         #[serde(default)]
         in_query: bool,
     },
+    /// OAuth2 client-credentials grant. At execute time the HTTP executor
+    /// POSTs `grant_type=client_credentials&...` to `token_url`, caches the
+    /// resulting `access_token` by `(token_url, client_id, scope)` until it
+    /// nears expiry, and attaches it as `Authorization: Bearer <token>`.
+    OAuth2ClientCredentials {
+        token_url: String,
+        client_id: String,
+        client_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        /// Optional `audience` parameter — Auth0 and some other providers
+        /// require it alongside client-credentials.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+    },
 }
 
 /// HTTP request payload representation.
