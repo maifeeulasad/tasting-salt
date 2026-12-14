@@ -1,7 +1,12 @@
 //! Binary entrypoint for `salt-server`.
 
 use salt_core::{ReqwestExecutor, SsrfPolicyEnforcer};
-use salt_server::{auth::ApiKeys, build_router_with_auth, AppState};
+use salt_server::{
+    auth::ApiKeys,
+    build_router_with_middleware,
+    ratelimit::{RateLimitConfig, RateLimiter},
+    AppState,
+};
 use salt_storage::FsStorage;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,6 +30,12 @@ async fn main() {
     } else {
         tracing::info!("api key authentication enabled");
     }
+    let limiter = RateLimiter::new(RateLimitConfig::from_env());
+    if limiter.is_disabled() {
+        tracing::info!("rate limiting disabled (set SALT_RATE_LIMIT_PER_MIN to enable)");
+    } else {
+        tracing::info!("rate limiting enabled per workspace");
+    }
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -38,7 +49,11 @@ async fn main() {
             .await
             .expect("connect postgres");
         pg.migrate().await.expect("migrate postgres");
-        let app = build_router_with_auth(Arc::new(AppState::new(http, Arc::new(pg))), keys);
+        let app = build_router_with_middleware(
+            Arc::new(AppState::new(http, Arc::new(pg))),
+            keys,
+            limiter,
+        );
         tracing::info!("salt-server listening on {addr} (postgres)");
         axum::serve(listener, app).await.expect("serve");
         return;
@@ -46,7 +61,7 @@ async fn main() {
 
     let state_dir = std::env::var("SALT_STATE_DIR").unwrap_or_else(|_| ".salt-server".into());
     let storage = Arc::new(FsStorage::new(state_dir));
-    let app = build_router_with_auth(Arc::new(AppState::new(http, storage)), keys);
+    let app = build_router_with_middleware(Arc::new(AppState::new(http, storage)), keys, limiter);
     tracing::info!("salt-server listening on {addr} (fs)");
     axum::serve(listener, app).await.expect("serve");
 }

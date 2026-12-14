@@ -4,6 +4,7 @@
 //! live SSE event streaming, and ephemeral webhook reception.
 
 pub mod auth;
+pub mod ratelimit;
 pub mod trace;
 
 use axum::extract::{Path, State};
@@ -130,21 +131,34 @@ pub struct TriggerRunResponse {
     pub status: salt_model::RunStatus,
 }
 
-/// Builds the Axum [`Router`] for `salt-server` with no authentication.
+/// Builds the Axum [`Router`] for `salt-server` with no authentication or rate limiting.
 pub fn build_router<H: HttpExecutor + 'static, S: Storage + 'static>(
     state: Arc<AppState<H, S>>,
 ) -> Router {
-    build_router_with_auth(state, auth::ApiKeys::default())
+    build_router_with_middleware(
+        state,
+        auth::ApiKeys::default(),
+        ratelimit::RateLimiter::new(ratelimit::RateLimitConfig::default()),
+    )
 }
 
-/// Builds the Axum [`Router`] with an [`auth::ApiKeys`] middleware layer.
-///
-/// When `keys` is empty, requests pass through unchanged. When populated,
-/// every route except `/health` requires `Authorization: Bearer <key>` or
-/// `X-Api-Key: <key>`.
+/// Builds the Axum [`Router`] with an [`auth::ApiKeys`] layer. Rate limiting is disabled.
 pub fn build_router_with_auth<H: HttpExecutor + 'static, S: Storage + 'static>(
     state: Arc<AppState<H, S>>,
     keys: auth::ApiKeys,
+) -> Router {
+    build_router_with_middleware(
+        state,
+        keys,
+        ratelimit::RateLimiter::new(ratelimit::RateLimitConfig::default()),
+    )
+}
+
+/// Builds the Axum [`Router`] with auth and rate-limiting middleware.
+pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'static>(
+    state: Arc<AppState<H, S>>,
+    keys: auth::ApiKeys,
+    limiter: ratelimit::RateLimiter,
 ) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -171,6 +185,10 @@ pub fn build_router_with_auth<H: HttpExecutor + 'static, S: Storage + 'static>(
         )
         .route("/api/v1/runs/{run_id}/events", get(stream_run_events::<H, S>))
         .route("/hooks/{run_id}/{step_id}", post(receive_webhook::<H, S>))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            ratelimit::enforce_rate_limit,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             keys,
             auth::require_api_key,
@@ -402,6 +420,56 @@ mod tests {
         assert_eq!(v1.run_id.0, v2.run_id.0);
         // Only one upstream HTTP call was made.
         assert_eq!(mock.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_returns_429_after_burst() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        let storage = Arc::new(InMemoryStorage::new());
+        let keys = auth::ApiKeys::default();
+        let limiter = ratelimit::RateLimiter::new(ratelimit::RateLimitConfig {
+            per_minute: 1,
+            burst: 1,
+        });
+        let app = build_router_with_middleware(
+            Arc::new(AppState::new(mock, storage)),
+            keys,
+            limiter,
+        );
+
+        // Hit a workspace-scoped GET (will 404, but that's fine — middleware
+        // runs before the handler).
+        let make = || {
+            Request::get("/api/v1/workspaces/acme/collections/nope")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let r1 = app.clone().oneshot(make()).await.unwrap();
+        assert_ne!(r1.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let r2 = app.clone().oneshot(make()).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Health is exempt.
+        let h = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+
+        // A second workspace has its own bucket.
+        let other = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/workspaces/other/collections/nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(other.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
