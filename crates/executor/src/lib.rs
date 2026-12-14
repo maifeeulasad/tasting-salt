@@ -180,8 +180,22 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
             .map(|(i, s)| (s.id.clone(), i))
             .collect();
 
+        let budget = plan
+            .ir
+            .budget_ms
+            .map(|ms| run_start + Duration::from_millis(ms));
+        let mut budget_exceeded = false;
+
         let mut idx = 0usize;
         while idx < plan.ir.ordered_steps.len() {
+            if let Some(deadline) = budget {
+                if Instant::now() >= deadline {
+                    budget_exceeded = true;
+                    run_failed = true;
+                    break;
+                }
+            }
+
             let step = &plan.ir.ordered_steps[idx];
             if prior_state.completed_steps.contains_key(&step.id) {
                 idx += 1;
@@ -302,6 +316,19 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
         };
         let duration_ms = run_start.elapsed().as_millis() as u64;
 
+        if budget_exceeded {
+            sink.emit(&RunEvent::StepFailed {
+                run_id: run_id.clone(),
+                step_id: "__budget__".to_string(),
+                error: format!(
+                    "workflow wall-clock budget exceeded ({} ms)",
+                    plan.ir.budget_ms.unwrap_or(0)
+                ),
+                will_retry: false,
+                timestamp: Utc::now(),
+            });
+        }
+
         sink.emit(&RunEvent::RunCompleted {
             run_id: run_id.clone(),
             status,
@@ -349,10 +376,18 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
             });
 
             let start = Instant::now();
-            match self
-                .execute_step_once(run_id, step, scope, sink, skipped_steps)
-                .await
-            {
+            let fut = self.execute_step_once(run_id, step, scope, sink, skipped_steps);
+            let attempt_result = match step.timeout_ms {
+                Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(SaltError::timeout(format!(
+                        "step `{}` exceeded timeout of {} ms",
+                        step.id, ms
+                    ))),
+                },
+                None => fut.await,
+            };
+            match attempt_result {
                 Ok((output, assertions, response)) => {
                     let duration_ms = start.elapsed().as_millis() as u64;
                     let all_passed = assertions.iter().all(|a| a.passed);
@@ -1297,5 +1332,112 @@ mod tests {
             mock.recorded_requests()[0].url,
             "https://example.com/step_two"
         );
+    }
+
+    #[tokio::test]
+    async fn step_timeout_fails_slow_step_without_retry() {
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "slow".into(),
+            name: "Slow".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![Step {
+                id: "wait".into(),
+                name: None,
+                on_error: OnError::Fail,
+                // 5ms timeout against a 100ms delay — must trip.
+                timeout_ms: Some(5),
+                kind: StepKind::Delay(salt_model::DelayStep {
+                    duration_ms: 100,
+                }),
+            }],
+            edges: vec![],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let mock = Arc::new(MockHttpExecutor::new());
+        let (exec, _sink) = make_executor(mock);
+        let res = exec.execute(&plan).await.expect("execute");
+
+        assert!(!res.is_success());
+        assert_eq!(res.steps.len(), 1);
+        assert_eq!(res.steps[0].step_id, "wait");
+        assert!(!res.steps[0].passed);
+        let err = res.steps[0].error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("timeout") || err.contains("exceeded"),
+            "expected timeout error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_budget_aborts_run_before_next_step() {
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "budget".into(),
+            name: "Budget".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "s1".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Delay(salt_model::DelayStep {
+                        duration_ms: 20,
+                    }),
+                },
+                Step {
+                    id: "s2".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Delay(salt_model::DelayStep {
+                        duration_ms: 20,
+                    }),
+                },
+            ],
+            edges: vec![Edge {
+                from: "s1".into(),
+                to: "s2".into(),
+                guard: None,
+            }],
+            outputs: IndexMap::new(),
+            // s1 sleeps 20ms; by then the 5ms budget is blown and s2 is skipped.
+            budget_ms: Some(5),
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let mock = Arc::new(MockHttpExecutor::new());
+        let (exec, sink) = make_executor(mock);
+        let res = exec.execute(&plan).await.expect("execute");
+
+        assert_eq!(res.status, RunStatus::Failed);
+        // s1 ran but s2 was skipped by the budget check.
+        assert!(res.steps.iter().any(|s| s.step_id == "s1"));
+        assert!(!res.steps.iter().any(|s| s.step_id == "s2"));
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            RunEvent::StepFailed { step_id, error, .. }
+                if step_id == "__budget__" && error.contains("budget")
+        )));
     }
 }
