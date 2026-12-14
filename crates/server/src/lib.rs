@@ -38,6 +38,10 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     pub secrets: Arc<dyn SecretStore>,
     pub channels: RwLock<HashMap<String, broadcast::Sender<RunEvent>>>,
     pub webhook_bus: Arc<InMemoryWebhookBus>,
+    /// Maps `(workspace_id, idempotency_key)` to a previously-returned response
+    /// so duplicate `POST /runs` submissions with the same `Idempotency-Key`
+    /// header return the original `run_id` without re-executing.
+    pub idempotency: RwLock<HashMap<(String, String), TriggerRunResponse>>,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -50,6 +54,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             secrets: Arc::new(EnvSecretStore),
             channels: RwLock::new(HashMap::new()),
             webhook_bus: Arc::new(InMemoryWebhookBus::new()),
+            idempotency: RwLock::new(HashMap::new()),
         }
     }
 
@@ -118,7 +123,7 @@ pub struct TriggerRunRequest {
 }
 
 /// Response payload for `POST /api/v1/workspaces/{ws}/runs`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriggerRunResponse {
     pub run_id: RunId,
     pub status: salt_model::RunStatus,
@@ -215,8 +220,23 @@ async fn load_workflow<H: HttpExecutor + 'static, S: Storage + 'static>(
 async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
     State(state): State<Arc<AppState<H, S>>>,
     Path(ws): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<TriggerRunRequest>,
 ) -> std::result::Result<(StatusCode, Json<TriggerRunResponse>), ApiError> {
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(key) = idem_key.as_ref() {
+        if let Ok(guard) = state.idempotency.read() {
+            if let Some(cached) = guard.get(&(ws.clone(), key.clone())) {
+                return Ok((StatusCode::ACCEPTED, Json(cached.clone())));
+            }
+        }
+    }
+
     let redactor = Arc::new(SecretRedactor::new());
     let secrets = Arc::new(RedactingSecretStore::new(
         Arc::clone(&state.secrets),
@@ -236,20 +256,25 @@ async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
         secrets,
         Arc::new(DefaultAssertionEvaluator::new(Arc::clone(&state.engine))),
         sink,
-        ws,
+        ws.clone(),
     );
 
     let result = runner
         .run_yaml(&req.yaml, req.env.as_deref(), &req.inputs)
         .await?;
 
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(TriggerRunResponse {
-            run_id: result.run_id,
-            status: result.status,
-        }),
-    ))
+    let response = TriggerRunResponse {
+        run_id: result.run_id,
+        status: result.status,
+    };
+
+    if let Some(key) = idem_key {
+        if let Ok(mut guard) = state.idempotency.write() {
+            guard.insert((ws, key), response.clone());
+        }
+    }
+
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
 async fn get_run<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -332,6 +357,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_dedupes_run_triggers() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        // Push TWO responses — if the second request dedupes correctly,
+        // only one response will be consumed.
+        for _ in 0..2 {
+            mock.push_response(RawResponse {
+                status: 200,
+                headers: IndexMap::new(),
+                body: r#"{"ok":true}"#.into(),
+                latency_ms: 1,
+            });
+        }
+        let storage = Arc::new(InMemoryStorage::new());
+        let app = build_router(Arc::new(AppState::new(mock.clone(), storage)));
+
+        let trigger_body = json!({
+            "yaml": "api_version: salt/v1\nkind: Collection\nname: Smoke\nrequests:\n  - id: ping\n    method: GET\n    url: https://example.com/ping\n    assertions:\n      - status: 200\n"
+        });
+        let make_req = || {
+            Request::post("/api/v1/workspaces/acme/runs")
+                .header("content-type", "application/json")
+                .header("idempotency-key", "abc-123")
+                .body(Body::from(trigger_body.to_string()))
+                .unwrap()
+        };
+
+        let r1 = app.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::ACCEPTED);
+        let b1 = axum::body::to_bytes(r1.into_body(), usize::MAX).await.unwrap();
+        let v1: TriggerRunResponse = serde_json::from_slice(&b1).unwrap();
+
+        let r2 = app.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::ACCEPTED);
+        let b2 = axum::body::to_bytes(r2.into_body(), usize::MAX).await.unwrap();
+        let v2: TriggerRunResponse = serde_json::from_slice(&b2).unwrap();
+
+        // Same run_id returned — second request was deduped.
+        assert_eq!(v1.run_id.0, v2.run_id.0);
+        // Only one upstream HTTP call was made.
+        assert_eq!(mock.recorded_requests().len(), 1);
     }
 
     #[tokio::test]
