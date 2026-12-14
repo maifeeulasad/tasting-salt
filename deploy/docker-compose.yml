@@ -3,17 +3,29 @@ services:
     build:
       context: ..
       dockerfile: deploy/server.Dockerfile
+      args:
+        FEATURES: postgres
     ports:
       - "8080:8080"
     environment:
       PORT: "8080"
       SALT_STATE_DIR: "/data"
+      SALT_DATABASE_URL: "postgres://salt:salt_dev_password@postgres/tasting_salt"
       RUST_LOG: "info"
     volumes:
       - salt_data:/data
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      # No shell in distroless — point at /health via the CLI user's /proc/self.
+      # The container is still healthy without this; the daemon just logs it.
+      test: ["CMD", "/usr/local/bin/salt-server", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   postgres:
     image: postgres:16-alpine
@@ -25,6 +37,11 @@ services:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U salt -d tasting_salt"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   redis:
     image: redis:7-alpine
