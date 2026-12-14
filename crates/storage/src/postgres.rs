@@ -7,7 +7,7 @@
 use crate::Storage;
 use async_trait::async_trait;
 use salt_error::{Result, SaltError};
-use salt_model::{Collection, RunId, RunResult, Workflow};
+use salt_model::{Collection, RunEvent, RunId, RunResult, RunStatus, StepResult, Workflow};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
@@ -258,16 +258,178 @@ impl Storage for PostgresStorage {
             .map_err(|e| SaltError::storage(format!("decode workflow: {e}")))
     }
 
-    async fn save_run(&self, _workspace_id: &str, _result: &RunResult) -> Result<()> {
-        Err(SaltError::storage(
-            "PostgresStorage::save_run not yet implemented",
-        ))
+    async fn save_run(&self, workspace_id: &str, result: &RunResult) -> Result<()> {
+        self.ensure_workspace(workspace_id).await?;
+        let outputs = serde_json::to_value(&result.outputs)
+            .map_err(|e| SaltError::storage(format!("serialize outputs: {e}")))?;
+
+        let mut tx = self.pool.begin().await.map_err(map_err("begin save_run"))?;
+
+        sqlx::query(
+            "INSERT INTO runs \
+             (run_id, workspace_id, target_name, status, duration_ms, outputs_json) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (run_id) DO UPDATE SET \
+                status = EXCLUDED.status, \
+                duration_ms = EXCLUDED.duration_ms, \
+                outputs_json = EXCLUDED.outputs_json",
+        )
+        .bind(&result.run_id.0)
+        .bind(workspace_id)
+        .bind(&result.target_name)
+        .bind(run_status_as_str(result.status))
+        .bind(result.duration_ms as i64)
+        .bind(&outputs)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err("insert runs"))?;
+
+        // Rewrite step + event rows so save_run is idempotent per run_id.
+        sqlx::query("DELETE FROM run_steps WHERE run_id = $1")
+            .bind(&result.run_id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err("delete run_steps"))?;
+        sqlx::query("DELETE FROM run_events WHERE run_id = $1")
+            .bind(&result.run_id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err("delete run_events"))?;
+
+        for step in &result.steps {
+            let ctx = serde_json::to_value(step)
+                .map_err(|e| SaltError::storage(format!("serialize step: {e}")))?;
+            sqlx::query(
+                "INSERT INTO run_steps \
+                 (run_id, step_id, passed, attempts, duration_ms, output_ref, context) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&result.run_id.0)
+            .bind(&step.step_id)
+            .bind(step.passed)
+            .bind(step.attempts as i32)
+            .bind(step.duration_ms as i64)
+            .bind::<Option<&str>>(None)
+            .bind(&ctx)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err("insert run_steps"))?;
+        }
+
+        for (seq, event) in result.events.iter().enumerate() {
+            let payload = serde_json::to_value(event)
+                .map_err(|e| SaltError::storage(format!("serialize event: {e}")))?;
+            sqlx::query(
+                "INSERT INTO run_events (run_id, seq, event_type, payload) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&result.run_id.0)
+            .bind(seq as i64)
+            .bind(event_kind(event))
+            .bind(&payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err("insert run_events"))?;
+        }
+
+        tx.commit().await.map_err(map_err("commit save_run"))?;
+        Ok(())
     }
 
-    async fn load_run(&self, _workspace_id: &str, _run_id: &RunId) -> Result<RunResult> {
-        Err(SaltError::storage(
-            "PostgresStorage::load_run not yet implemented",
-        ))
+    async fn load_run(&self, workspace_id: &str, run_id: &RunId) -> Result<RunResult> {
+        let row = sqlx::query(
+            "SELECT target_name, status, duration_ms, outputs_json \
+             FROM runs WHERE workspace_id = $1 AND run_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(&run_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err("load_run"))?;
+
+        let row =
+            row.ok_or_else(|| SaltError::storage(format!("run `{}` not found", run_id.0)))?;
+        let target_name: String = row.try_get("target_name").map_err(map_err("decode"))?;
+        let status_str: String = row.try_get("status").map_err(map_err("decode"))?;
+        let duration_ms: i64 = row.try_get("duration_ms").map_err(map_err("decode"))?;
+        let outputs_json: serde_json::Value =
+            row.try_get("outputs_json").map_err(map_err("decode"))?;
+        let outputs = serde_json::from_value(outputs_json)
+            .map_err(|e| SaltError::storage(format!("decode outputs: {e}")))?;
+
+        let step_rows = sqlx::query(
+            "SELECT context FROM run_steps WHERE run_id = $1 \
+             ORDER BY step_id",
+        )
+        .bind(&run_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err("select run_steps"))?;
+        let mut steps = Vec::with_capacity(step_rows.len());
+        for r in step_rows {
+            let ctx: Option<serde_json::Value> = r.try_get("context").map_err(map_err("decode"))?;
+            let ctx = ctx.ok_or_else(|| SaltError::storage("missing step context"))?;
+            let step: StepResult = serde_json::from_value(ctx)
+                .map_err(|e| SaltError::storage(format!("decode step: {e}")))?;
+            steps.push(step);
+        }
+
+        let event_rows = sqlx::query(
+            "SELECT payload FROM run_events WHERE run_id = $1 ORDER BY seq",
+        )
+        .bind(&run_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err("select run_events"))?;
+        let mut events = Vec::with_capacity(event_rows.len());
+        for r in event_rows {
+            let payload: serde_json::Value = r.try_get("payload").map_err(map_err("decode"))?;
+            let ev: RunEvent = serde_json::from_value(payload)
+                .map_err(|e| SaltError::storage(format!("decode event: {e}")))?;
+            events.push(ev);
+        }
+
+        Ok(RunResult {
+            run_id: run_id.clone(),
+            target_name,
+            status: str_as_run_status(&status_str),
+            duration_ms: duration_ms as u64,
+            steps,
+            outputs,
+            events,
+        })
+    }
+}
+
+fn run_status_as_str(s: RunStatus) -> &'static str {
+    match s {
+        RunStatus::Pending => "pending",
+        RunStatus::Running => "running",
+        RunStatus::Succeeded => "succeeded",
+        RunStatus::Failed => "failed",
+        RunStatus::Canceled => "canceled",
+    }
+}
+
+fn str_as_run_status(s: &str) -> RunStatus {
+    match s {
+        "running" => RunStatus::Running,
+        "succeeded" => RunStatus::Succeeded,
+        "failed" => RunStatus::Failed,
+        "canceled" => RunStatus::Canceled,
+        _ => RunStatus::Pending,
+    }
+}
+
+fn event_kind(e: &RunEvent) -> &'static str {
+    match e {
+        RunEvent::RunStarted { .. } => "run_started",
+        RunEvent::StepStarted { .. } => "step_started",
+        RunEvent::StepCompleted { .. } => "step_completed",
+        RunEvent::StepFailed { .. } => "step_failed",
+        RunEvent::CheckpointReached { .. } => "checkpoint_reached",
+        RunEvent::RunCompleted { .. } => "run_completed",
+        _ => "unknown",
     }
 }
 
@@ -325,6 +487,44 @@ mod tests {
         .await
         .expect("count");
         assert_eq!(versions.0, 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_run_round_trip() {
+        let url = match std::env::var("SALT_PG_TEST_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("skipping: set SALT_PG_TEST_URL to run");
+                return;
+            }
+        };
+        let store = PostgresStorage::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+
+        let ws = format!("test_{}", ulid_like());
+        let run = RunResult {
+            run_id: RunId::new(),
+            target_name: "demo".into(),
+            status: RunStatus::Succeeded,
+            duration_ms: 42,
+            steps: vec![StepResult {
+                step_id: "s1".into(),
+                passed: true,
+                attempts: 1,
+                duration_ms: 12,
+                output: serde_json::json!({"ok": true}),
+                assertions: vec![],
+                error: None,
+                response: None,
+            }],
+            outputs: Default::default(),
+            events: vec![],
+        };
+        store.save_run(&ws, &run).await.expect("save");
+        // Idempotent re-save.
+        store.save_run(&ws, &run).await.expect("resave");
+        let loaded = store.load_run(&ws, &run.run_id).await.expect("load");
+        assert_eq!(loaded, run);
     }
 
     fn ulid_like() -> String {
