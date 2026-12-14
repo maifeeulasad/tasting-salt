@@ -68,6 +68,24 @@ pub enum Body {
     /// `{"query": ..., "variables": ..., "operationName": ...}` with
     /// `Content-Type: application/json`.
     Graphql(GraphqlBody),
+    /// `multipart/form-data` body. Each [`MultipartField`] becomes one part.
+    Multipart(Vec<MultipartField>),
+}
+
+/// A single part of a [`Body::Multipart`] payload. Either text or a byte blob
+/// (base64-encoded on the wire so YAML/JSON authoring is safe).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultipartField {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Base64-encoded raw bytes. Takes precedence over `value` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "bytes_base64")]
+    pub bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "content_type")]
+    pub content_type: Option<String>,
 }
 
 /// Payload of a [`Body::Graphql`] request.

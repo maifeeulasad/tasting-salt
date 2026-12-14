@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use reqwest::Method;
 use salt_error::{Result, SaltError};
-use salt_model::{Auth, Body, GraphqlBody, HttpMethod, PreparedRequest, RawResponse};
+use base64::Engine;
+use salt_model::{
+    Auth, Body, GraphqlBody, HttpMethod, MultipartField, PreparedRequest, RawResponse,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -101,6 +104,7 @@ impl HttpExecutor for ReqwestExecutor {
             Body::Form(form) => builder.form(form),
             Body::Raw(raw) => builder.body(raw.clone()),
             Body::Graphql(gql) => builder.json(&graphql_payload(gql)),
+            Body::Multipart(fields) => builder.multipart(build_multipart(fields)?),
             _ => builder,
         };
 
@@ -149,6 +153,36 @@ fn graphql_payload(gql: &GraphqlBody) -> serde_json::Value {
         obj.insert("operationName".into(), serde_json::Value::String(op.clone()));
     }
     serde_json::Value::Object(obj)
+}
+
+/// Builds a `reqwest::multipart::Form` from author-friendly [`MultipartField`]s.
+///
+/// Each field becomes one part. `bytes_base64` takes precedence over `value`
+/// so a field with both set is treated as a binary upload (base64 is decoded
+/// before sending). `filename` promotes a text part to a file part and
+/// `content_type` overrides the default.
+fn build_multipart(fields: &[MultipartField]) -> Result<reqwest::multipart::Form> {
+    let mut form = reqwest::multipart::Form::new();
+    for f in fields {
+        let mut part = if let Some(encoded) = &f.bytes_base64 {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|e| SaltError::config(format!("multipart field `{}` base64: {e}", f.name)))?;
+            reqwest::multipart::Part::bytes(bytes)
+        } else {
+            reqwest::multipart::Part::text(f.value.clone().unwrap_or_default())
+        };
+        if let Some(fname) = &f.filename {
+            part = part.file_name(fname.clone());
+        }
+        if let Some(ct) = &f.content_type {
+            part = part
+                .mime_str(ct)
+                .map_err(|e| SaltError::config(format!("multipart field `{}` content_type: {e}", f.name)))?;
+        }
+        form = form.part(f.name.clone(), part);
+    }
+    Ok(form)
 }
 
 /// Deterministic FIFO mock [`HttpExecutor`] for unit & integration tests.
@@ -278,5 +312,50 @@ mod graphql_tests {
         let obj = v.as_object().unwrap();
         assert!(!obj.contains_key("variables"));
         assert!(!obj.contains_key("operationName"));
+    }
+}
+
+#[cfg(test)]
+mod multipart_tests {
+    use super::*;
+
+    #[test]
+    fn multipart_text_field_builds() {
+        let fields = vec![MultipartField {
+            name: "username".into(),
+            value: Some("alice".into()),
+            bytes_base64: None,
+            filename: None,
+            content_type: None,
+        }];
+        let form = build_multipart(&fields).expect("build");
+        // Form itself isn't readable here, but consuming it must not panic.
+        drop(form);
+    }
+
+    #[test]
+    fn multipart_rejects_bad_base64() {
+        let fields = vec![MultipartField {
+            name: "file".into(),
+            value: None,
+            bytes_base64: Some("not*valid*base64".into()),
+            filename: Some("a.bin".into()),
+            content_type: None,
+        }];
+        let err = build_multipart(&fields).unwrap_err();
+        assert!(err.to_string().contains("base64"), "got {err}");
+    }
+
+    #[test]
+    fn multipart_rejects_bad_mime() {
+        let fields = vec![MultipartField {
+            name: "f".into(),
+            value: Some("x".into()),
+            bytes_base64: None,
+            filename: None,
+            content_type: Some("not a mime".into()),
+        }];
+        let err = build_multipart(&fields).unwrap_err();
+        assert!(err.to_string().contains("content_type"), "got {err}");
     }
 }
