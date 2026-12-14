@@ -4,6 +4,9 @@
 //! missing step references, cycle detection, and expression syntax errors surface here
 //! before any HTTP request is executed.
 
+pub mod mermaid;
+pub use mermaid::to_mermaid;
+
 use indexmap::IndexMap;
 use salt_error::{Result, SaltError};
 use salt_expr::ScriptEngine;
