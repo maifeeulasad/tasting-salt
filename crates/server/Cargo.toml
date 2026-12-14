@@ -9,6 +9,10 @@ description = "Axum HTTP + SSE cloud server for Tasting Salt"
 name = "salt-server"
 path = "src/main.rs"
 
+[features]
+default = []
+postgres = ["salt-storage/postgres"]
+
 [dependencies]
 salt-error.workspace = true
 salt-model.workspace = true
