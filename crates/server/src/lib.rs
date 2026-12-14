@@ -178,6 +178,10 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
             "/api/v1/workspaces/{ws}/workflows/{id}",
             get(load_workflow::<H, S>),
         )
+        .route(
+            "/api/v1/workspaces/{ws}/workflows/{id}/mermaid",
+            get(workflow_mermaid::<H, S>),
+        )
         .route("/api/v1/workspaces/{ws}/runs", post(trigger_run::<H, S>))
         .route(
             "/api/v1/workspaces/{ws}/runs/{run_id}",
@@ -235,6 +239,20 @@ async fn load_workflow<H: HttpExecutor + 'static, S: Storage + 'static>(
 ) -> std::result::Result<Json<Workflow>, ApiError> {
     let wf = state.storage.load_workflow(&ws, &id).await?;
     Ok(Json(wf))
+}
+
+async fn workflow_mermaid<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, id)): Path<(String, String)>,
+) -> std::result::Result<Response, ApiError> {
+    let wf = state.storage.load_workflow(&ws, &id).await?;
+    let diagram = salt_workflow::to_mermaid(&wf);
+    let mut resp = diagram.into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/vnd.mermaid; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -420,6 +438,48 @@ mod tests {
         assert_eq!(v1.run_id.0, v2.run_id.0);
         // Only one upstream HTTP call was made.
         assert_eq!(mock.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workflow_mermaid_endpoint_serves_flowchart() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        let storage = Arc::new(InMemoryStorage::new());
+        let app = build_router(Arc::new(AppState::new(mock, storage.clone())));
+
+        let wf = salt_model::Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "greet".into(),
+            name: "Greet".into(),
+            version: 1,
+            inputs: vec![],
+            environments: Default::default(),
+            steps: vec![],
+            edges: vec![],
+            outputs: Default::default(),
+        };
+        storage.save_workflow("acme", &wf).await.unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::get("/api/v1/workspaces/acme/workflows/greet/mermaid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ct.starts_with("text/vnd.mermaid"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("flowchart TD"));
     }
 
     #[tokio::test]
