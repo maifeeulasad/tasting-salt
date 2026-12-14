@@ -1,0 +1,33 @@
+# Build output — must never ship into the image or the build context.
+target/
+**/target/
+
+# VCS / editor noise
+.git/
+.gitignore
+.github/
+.vscode/
+.idea/
+
+# Design notes and local scratch — not needed by the build
+agents/
+docs/
+examples/
+.salt/
+.salt-server/
+
+# Documentation not consumed by the build
+README.md
+LICENSE
+
+# Deploy configs (compose/README) — the Dockerfile copies what it needs
+deploy/docker-compose.yml
+
+# OS detritus
+.DS_Store
+Thumbs.db
+
+# Local env files — never bake credentials into an image
+.env
+.env.*
+!.env.example
