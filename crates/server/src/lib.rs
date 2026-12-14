@@ -4,6 +4,7 @@
 //! live SSE event streaming, and ephemeral webhook reception.
 
 pub mod auth;
+pub mod trace;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -174,6 +175,7 @@ pub fn build_router_with_auth<H: HttpExecutor + 'static, S: Storage + 'static>(
             keys,
             auth::require_api_key,
         ))
+        .layer(axum::middleware::from_fn(trace::trace_requests))
         .with_state(state)
 }
 
