@@ -4,8 +4,15 @@
 //! share an identical trait contract. Enable the `postgres` feature to pull in
 //! [`postgres::PostgresStorage`] for hosted deployments.
 
+//! Persistence abstractions (`salt-storage`): [`Storage`] trait, [`FsStorage`],
+//! [`InMemoryStorage`], [`ObjectStore`], and optional [`PostgresStorage`].
+
+pub mod object_store;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
+
+pub use object_store::{FsObjectStore, InMemoryObjectStore, ObjectStore};
 
 use async_trait::async_trait;
 use salt_error::{Result, SaltError};

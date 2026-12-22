@@ -24,6 +24,7 @@ pub struct ApiKeys {
 
 impl ApiKeys {
     /// Build from an iterator; ignores empty strings.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I, S>(iter: I) -> Self
     where
         I: IntoIterator<Item = S>,

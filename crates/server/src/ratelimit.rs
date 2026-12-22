@@ -21,18 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Immutable rate-limit configuration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RateLimitConfig {
     /// Sustained rate in requests per minute. `0` disables rate limiting.
     pub per_minute: u32,
     /// Maximum burst size (bucket capacity). Falls back to `per_minute` if 0.
     pub burst: u32,
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self { per_minute: 0, burst: 0 }
-    }
 }
 
 impl RateLimitConfig {
