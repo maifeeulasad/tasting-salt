@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use salt_core::{DefaultAssertionEvaluator, HttpExecutor, SecretStore};
-use salt_error::Result;
+use salt_error::{Result, SaltError};
 use salt_executor::EventSink;
 use salt_expr::ScriptEngine;
 use salt_model::RunResult;
@@ -12,7 +12,10 @@ use salt_storage::Storage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use ulid::Ulid;
 
 /// Enqueued execution job consumed by a [`Worker`].
@@ -79,6 +82,100 @@ impl RunQueue for InMemoryRunQueue {
 
     async fn dequeue(&self) -> Result<Option<RunJob>> {
         Ok(self.queue.lock().expect("lock queue").pop_front())
+    }
+}
+
+/// Durable filesystem-backed [`RunQueue`] for multi-process worker deployments.
+pub struct FileRunQueue {
+    dir: PathBuf,
+    seq: AtomicU64,
+}
+
+impl FileRunQueue {
+    /// Creates a [`FileRunQueue`] storing pending jobs as JSON files under `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            seq: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl RunQueue for FileRunQueue {
+    async fn enqueue(&self, job: RunJob) -> Result<bool> {
+        tokio::fs::create_dir_all(&self.dir)
+            .await
+            .map_err(|e| SaltError::storage(format!("create queue dir: {e}")))?;
+
+        if let Some(ref key) = job.idempotency_key {
+            let seen_dir = self.dir.join(".seen");
+            tokio::fs::create_dir_all(&seen_dir)
+                .await
+                .map_err(|e| SaltError::storage(format!("create seen dir: {e}")))?;
+            let safe_ws: String = job
+                .workspace_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let safe_key: String = key
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let marker = seen_dir.join(format!("{safe_ws}__{safe_key}"));
+            if tokio::fs::try_exists(&marker).await.unwrap_or(false) {
+                return Ok(false);
+            }
+            tokio::fs::write(&marker, b"1")
+                .await
+                .map_err(|e| SaltError::storage(format!("write idempotency marker: {e}")))?;
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .dir
+            .join(format!("{nanos:022}_{seq:08}_{}.json", job.job_id));
+        let bytes = serde_json::to_vec_pretty(&job)
+            .map_err(|e| SaltError::storage(format!("serialize job: {e}")))?;
+        tokio::fs::write(&path, bytes)
+            .await
+            .map_err(|e| SaltError::storage(format!("write job file: {e}")))?;
+        Ok(true)
+    }
+
+    async fn dequeue(&self) -> Result<Option<RunJob>> {
+        if !tokio::fs::try_exists(&self.dir).await.unwrap_or(false) {
+            return Ok(None);
+        }
+        let mut entries = tokio::fs::read_dir(&self.dir)
+            .await
+            .map_err(|e| SaltError::storage(format!("read queue dir: {e}")))?;
+        let mut files = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| SaltError::storage(format!("iterate queue dir: {e}")))?
+        {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        let Some(first) = files.into_iter().next() else {
+            return Ok(None);
+        };
+        let raw = tokio::fs::read_to_string(&first)
+            .await
+            .map_err(|e| SaltError::storage(format!("read job file: {e}")))?;
+        let job: RunJob = serde_json::from_str(&raw)
+            .map_err(|e| SaltError::storage(format!("parse job file: {e}")))?;
+        let _ = tokio::fs::remove_file(&first).await;
+        Ok(Some(job))
     }
 }
 
@@ -183,5 +280,28 @@ mod tests {
 
         let processed = worker.run_until_empty().await.unwrap();
         assert_eq!(processed, 1);
+    }
+
+    #[tokio::test]
+    async fn file_run_queue_persists_fifo_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("salt_q_test_{}", Ulid::new()));
+        let queue = FileRunQueue::new(&dir);
+
+        let mut j1 = RunJob::new("ws1", "yaml1");
+        j1.idempotency_key = Some("k1".into());
+        let j2 = j1.clone();
+        let j3 = RunJob::new("ws1", "yaml3");
+
+        assert!(queue.enqueue(j1.clone()).await.unwrap());
+        assert!(!queue.enqueue(j2).await.unwrap());
+        assert!(queue.enqueue(j3.clone()).await.unwrap());
+
+        let d1 = queue.dequeue().await.unwrap().unwrap();
+        assert_eq!(d1.job_id, j1.job_id);
+        let d2 = queue.dequeue().await.unwrap().unwrap();
+        assert_eq!(d2.job_id, j3.job_id);
+        assert!(queue.dequeue().await.unwrap().is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

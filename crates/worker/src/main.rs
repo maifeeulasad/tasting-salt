@@ -7,7 +7,7 @@ use salt_core::{
 use salt_executor::{RedactingEventSink, StdoutEventSink};
 use salt_expr::RhaiEngine;
 use salt_storage::FsStorage;
-use salt_worker::{InMemoryRunQueue, Worker};
+use salt_worker::{FileRunQueue, Worker};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,12 +18,13 @@ async fn main() {
         .init();
 
     let state_dir = std::env::var("SALT_STATE_DIR").unwrap_or_else(|_| ".salt-worker".into());
+    let queue_dir = std::env::var("SALT_QUEUE_DIR").unwrap_or_else(|_| ".salt-queue".into());
     let poll_ms: u64 = std::env::var("SALT_WORKER_POLL_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(500);
 
-    let queue = Arc::new(InMemoryRunQueue::new());
+    let queue = Arc::new(FileRunQueue::new(queue_dir));
     let http = Arc::new(ReqwestExecutor::new(Arc::new(SsrfPolicyEnforcer)));
     let storage = Arc::new(FsStorage::new(state_dir));
     let engine = Arc::new(RhaiEngine::new());
