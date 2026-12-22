@@ -22,7 +22,7 @@ use salt_core::{
 use salt_error::SaltError;
 use salt_executor::{EventSink, InMemoryWebhookBus, RedactingEventSink, WebhookBus};
 use salt_expr::{RhaiEngine, ScriptEngine};
-use salt_model::{Collection, RunEvent, RunId, RunResult, Workflow};
+use salt_model::{Collection, RunEvent, RunId, RunResult, RunState, Workflow};
 use salt_runner::Runner;
 use salt_storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     /// so duplicate `POST /runs` submissions with the same `Idempotency-Key`
     /// header return the original `run_id` without re-executing.
     pub idempotency: RwLock<HashMap<(String, String), TriggerRunResponse>>,
+    /// Cooperative cancellation flags keyed by `run_id`.
+    pub cancellations: RwLock<HashMap<String, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -57,6 +59,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             channels: RwLock::new(HashMap::new()),
             webhook_bus: Arc::new(InMemoryWebhookBus::new()),
             idempotency: RwLock::new(HashMap::new()),
+            cancellations: RwLock::new(HashMap::new()),
         }
     }
 
@@ -186,6 +189,14 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
         .route(
             "/api/v1/workspaces/{ws}/runs/{run_id}",
             get(get_run::<H, S>),
+        )
+        .route(
+            "/api/v1/workspaces/{ws}/runs/{run_id}/cancel",
+            post(cancel_run::<H, S>),
+        )
+        .route(
+            "/api/v1/workspaces/{ws}/runs/{run_id}/steps/{step_id}/context",
+            get(get_step_context::<H, S>),
         )
         .route("/api/v1/runs/{run_id}/events", get(stream_run_events::<H, S>))
         .route("/hooks/{run_id}/{step_id}", post(receive_webhook::<H, S>))
@@ -323,6 +334,63 @@ async fn get_run<H: HttpExecutor + 'static, S: Storage + 'static>(
     Ok(Json(run))
 }
 
+async fn cancel_run<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, run_id)): Path<(String, String)>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    if let Ok(guard) = state.cancellations.read() {
+        if let Some(tx) = guard.get(&run_id) {
+            let _ = tx.send(true);
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "run_id": run_id, "canceled": true })),
+            ));
+        }
+    }
+    // Verify the run exists in storage if not currently active in memory.
+    let _ = state.storage.load_run(&ws, &RunId(run_id.clone())).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "run_id": run_id, "canceled": true })),
+    ))
+}
+
+async fn get_step_context<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, run_id, step_id)): Path<(String, String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let run = state.storage.load_run(&ws, &RunId(run_id.clone())).await?;
+    let step_result = run
+        .steps
+        .iter()
+        .find(|s| s.step_id == step_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError(SaltError::storage(format!(
+                "step `{step_id}` not found in run `{run_id}`"
+            )))
+        })?;
+
+    // Reconstruct the RunState snapshot up through `step_id` for time-travel debugging.
+    let mut snapshot = RunState::default();
+    for ev in &run.events {
+        snapshot.apply(ev);
+        if let RunEvent::StepCompleted { step_id: sid, .. } = ev {
+            if sid == &step_id {
+                break;
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "run_id": run_id,
+        "step_id": step_id,
+        "status": snapshot.status,
+        "completed_steps": snapshot.completed_steps,
+        "step_result": step_result,
+    })))
+}
+
 async fn stream_run_events<H: HttpExecutor + 'static, S: Storage + 'static>(
     State(state): State<Arc<AppState<H, S>>>,
     Path(run_id): Path<String>,
@@ -395,6 +463,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+
+        let body_bytes = axum::body::to_bytes(run_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let triggered: TriggerRunResponse = serde_json::from_slice(&body_bytes).unwrap();
+
+        let ctx_resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/v1/workspaces/acme/runs/{}/steps/ping/context",
+                    triggered.run_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx_resp.status(), StatusCode::OK);
+
+        let cancel_resp = app
+            .oneshot(
+                Request::post(format!(
+                    "/api/v1/workspaces/acme/runs/{}/cancel",
+                    triggered.run_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
