@@ -19,10 +19,10 @@ use salt_core::{
     DefaultAssertionEvaluator, EnvSecretStore, HttpExecutor, RedactingSecretStore, SecretRedactor,
     SecretStore,
 };
-use salt_error::SaltError;
+use salt_error::{Result as SaltResult, SaltError};
 use salt_executor::{EventSink, InMemoryWebhookBus, RedactingEventSink, WebhookBus};
 use salt_expr::{RhaiEngine, ScriptEngine};
-use salt_model::{Collection, RunEvent, RunId, RunResult, RunState, Workflow};
+use salt_model::{Collection, RunEvent, RunId, RunResult, RunState, SecretString, Workflow};
 use salt_runner::Runner;
 use salt_storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     pub cancellations: RwLock<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     /// Append-only per-run event buffer for `Last-Event-ID` SSE replay.
     pub event_logs: RwLock<HashMap<String, Vec<RunEvent>>>,
+    /// Workspace-scoped runtime secrets set via `POST /api/v1/workspaces/{ws}/secrets`.
+    pub workspace_secrets: Arc<RwLock<HashMap<(String, String), String>>>,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -63,6 +65,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             idempotency: RwLock::new(HashMap::new()),
             cancellations: RwLock::new(HashMap::new()),
             event_logs: RwLock::new(HashMap::new()),
+            workspace_secrets: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -202,6 +205,7 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
             get(get_step_context::<H, S>),
         )
         .route("/api/v1/runs/{run_id}/events", get(stream_run_events::<H, S>))
+        .route("/api/v1/workspaces/{ws}/secrets", post(set_secret::<H, S>))
         .route("/hooks/{run_id}/{step_id}", post(receive_webhook::<H, S>))
         .layer(axum::middleware::from_fn_with_state(
             limiter,
@@ -290,8 +294,13 @@ async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
     }
 
     let redactor = Arc::new(SecretRedactor::new());
+    let scoped_secrets: Arc<dyn SecretStore> = Arc::new(WorkspaceSecretStore {
+        workspace_id: ws.clone(),
+        store: Arc::clone(&state.workspace_secrets),
+        fallback: Arc::clone(&state.secrets),
+    });
     let secrets = Arc::new(RedactingSecretStore::new(
-        Arc::clone(&state.secrets),
+        scoped_secrets,
         redactor.clone(),
     ));
     let channel_key = format!("{ws}:latest");
@@ -450,6 +459,48 @@ async fn stream_run_events<H: HttpExecutor + 'static, S: Storage + 'static>(
     Sse::new(replay_stream.chain(live_stream)).keep_alive(KeepAlive::default())
 }
 
+/// Workspace-scoped [`SecretStore`] falling back to the global store.
+struct WorkspaceSecretStore {
+    workspace_id: String,
+    store: Arc<RwLock<HashMap<(String, String), String>>>,
+    fallback: Arc<dyn SecretStore>,
+}
+
+impl SecretStore for WorkspaceSecretStore {
+    fn resolve(&self, key: &str) -> SaltResult<SecretString> {
+        if let Ok(guard) = self.store.read() {
+            if let Some(val) = guard.get(&(self.workspace_id.clone(), key.to_string())) {
+                return Ok(SecretString::new(val.clone()));
+            }
+        }
+        self.fallback.resolve(key)
+    }
+}
+
+/// Request payload for `POST /api/v1/workspaces/{ws}/secrets`.
+#[derive(Debug, Deserialize)]
+struct SetSecretRequest {
+    key: String,
+    value: String,
+}
+
+async fn set_secret<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path(ws): Path<String>,
+    Json(req): Json<SetSecretRequest>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    if req.key.trim().is_empty() {
+        return Err(ApiError(SaltError::validation("secret key cannot be empty")));
+    }
+    if let Ok(mut guard) = state.workspace_secrets.write() {
+        guard.insert((ws.clone(), req.key.clone()), req.value);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "workspace": ws, "key": req.key, "stored": true })),
+    ))
+}
+
 async fn receive_webhook<H: HttpExecutor + 'static, S: Storage + 'static>(
     State(state): State<Arc<AppState<H, S>>>,
     Path((run_id, step_id)): Path<(String, String)>,
@@ -556,6 +607,59 @@ mod tests {
         let sse_text = String::from_utf8_lossy(&sse_body);
         assert!(sse_text.contains("id: 2"));
         assert!(!sse_text.contains("id: 1\n"));
+    }
+
+    #[tokio::test]
+    async fn workspace_secrets_resolve_and_never_echo_plaintext() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: r#"{"ok":true}"#.into(),
+            latency_ms: 2,
+        });
+        let app = build_router(Arc::new(AppState::new(
+            mock.clone(),
+            Arc::new(InMemoryStorage::new()),
+        )));
+
+        let set_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/secrets")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"key": "API_TOKEN", "value": "tok_live_xyz"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), StatusCode::CREATED);
+        let set_body = axum::body::to_bytes(set_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&set_body).contains("tok_live_xyz"));
+
+        let run_resp = app
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "yaml": "api_version: salt/v1\nkind: Collection\nname: AuthSmoke\nrequests:\n  - id: ping\n    method: GET\n    url: https://example.com/ping\n    headers:\n      x-api-key: secret:API_TOKEN\n    assertions:\n      - status: 200\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            mock.recorded_requests()[0].headers.get("x-api-key"),
+            Some(&"tok_live_xyz".to_string())
+        );
     }
 
     #[tokio::test]
