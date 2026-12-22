@@ -13,6 +13,7 @@ members = [
     "crates/server",
     "crates/worker",
     "crates/scheduler",
+    "crates/desktop",
 ]
 
 [workspace.package]

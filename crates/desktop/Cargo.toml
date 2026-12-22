@@ -1,0 +1,24 @@
+[package]
+name = "salt-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri v2 desktop backend shell wrapping the Astro + React UI for Tasting Salt"
+
+[features]
+default = []
+tauri-app = ["dep:tauri"]
+
+[dependencies]
+salt-error.workspace = true
+salt-model.workspace = true
+salt-expr.workspace = true
+salt-core.workspace = true
+salt-workflow.workspace = true
+salt-executor.workspace = true
+salt-storage.workspace = true
+salt-runner.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tauri = { version = "2", optional = true }
