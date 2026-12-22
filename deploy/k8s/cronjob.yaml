@@ -1,0 +1,35 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tasting-salt-smoke
+  labels:
+    app: tasting-salt
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+          containers:
+            - name: salt
+              image: ghcr.io/maifeeulasad/tasting-salt:latest
+              args:
+                - run
+                - /etc/salt/suite.api.yaml
+                - --strict-ssrf
+                - --junit
+                - /tmp/junit.xml
+              volumeMounts:
+                - name: suite
+                  mountPath: /etc/salt
+                  readOnly: true
+          volumes:
+            - name: suite
+              configMap:
+                name: tasting-salt-suite
