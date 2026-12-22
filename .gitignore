@@ -4,3 +4,8 @@
 # Rust build artifacts
 /target/
 Cargo.lock
+
+# Frontend (Astro / Node)
+/ui/node_modules/
+/ui/dist/
+/ui/.astro/

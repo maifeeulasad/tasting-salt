@@ -1,0 +1,117 @@
+/**
+ * Typed client bridging `salt-server` REST/SSE endpoints and Tauri desktop IPC.
+ */
+
+export interface TriggerRunResponse {
+  run_id: string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'canceled';
+}
+
+export interface AssertionOutcome {
+  description: string;
+  passed: boolean;
+  message?: string | null;
+}
+
+export interface StepResult {
+  step_id: string;
+  passed: boolean;
+  attempts: number;
+  duration_ms: number;
+  output: unknown;
+  assertions: AssertionOutcome[];
+  error?: string | null;
+}
+
+export interface RunResult {
+  run_id: string;
+  target_name: string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'canceled';
+  duration_ms: number;
+  steps: StepResult[];
+  outputs: Record<string, unknown>;
+}
+
+interface TauriInternals {
+  invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+}
+
+function getTauri(): TauriInternals | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __TAURI_INTERNALS__?: TauriInternals };
+  return w.__TAURI_INTERNALS__ ?? null;
+}
+
+export function isDesktopRuntime(): boolean {
+  return getTauri() !== null;
+}
+
+export async function validateYaml(yaml: string): Promise<string[]> {
+  const tauri = getTauri();
+  if (tauri) {
+    return tauri.invoke<string[]>('validate_yaml', { yaml });
+  }
+  // In server mode, a dry-run validation can be done client-side or via workflow endpoint.
+  if (!yaml.trim()) {
+    throw new Error('YAML cannot be empty');
+  }
+  return [];
+}
+
+export async function renderMermaid(yaml: string): Promise<string> {
+  const tauri = getTauri();
+  if (tauri) {
+    return tauri.invoke<string>('workflow_mermaid', { yaml });
+  }
+  return 'flowchart TD\n  start([Run via Tauri or salt-server /workflows/{id}/mermaid])';
+}
+
+export async function triggerRun(
+  serverUrl: string,
+  workspace: string,
+  yaml: string,
+  apiKey?: string,
+): Promise<TriggerRunResponse | RunResult> {
+  const tauri = getTauri();
+  if (tauri) {
+    return tauri.invoke<RunResult>('run_yaml', { yaml, envName: null, inputs: {} });
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  const res = await fetch(`${serverUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspace}/runs`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ yaml }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`HTTP ${res.status}: ${errText}`);
+  }
+  return res.json() as Promise<TriggerRunResponse>;
+}
+
+export async function fetchRunResult(
+  serverUrl: string,
+  workspace: string,
+  runId: string,
+  apiKey?: string,
+): Promise<RunResult> {
+  const headers: Record<string, string> = {};
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  const res = await fetch(
+    `${serverUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspace}/runs/${runId}`,
+    { headers },
+  );
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+  return res.json() as Promise<RunResult>;
+}
