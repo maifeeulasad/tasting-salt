@@ -46,6 +46,8 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     pub idempotency: RwLock<HashMap<(String, String), TriggerRunResponse>>,
     /// Cooperative cancellation flags keyed by `run_id`.
     pub cancellations: RwLock<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    /// Append-only per-run event buffer for `Last-Event-ID` SSE replay.
+    pub event_logs: RwLock<HashMap<String, Vec<RunEvent>>>,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -60,6 +62,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             webhook_bus: Arc::new(InMemoryWebhookBus::new()),
             idempotency: RwLock::new(HashMap::new()),
             cancellations: RwLock::new(HashMap::new()),
+            event_logs: RwLock::new(HashMap::new()),
         }
     }
 
@@ -312,6 +315,10 @@ async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
         .run_yaml(&req.yaml, req.env.as_deref(), &req.inputs)
         .await?;
 
+    if let Ok(mut logs) = state.event_logs.write() {
+        logs.insert(result.run_id.0.clone(), result.events.clone());
+    }
+
     let response = TriggerRunResponse {
         run_id: result.run_id,
         status: result.status,
@@ -394,18 +401,53 @@ async fn get_step_context<H: HttpExecutor + 'static, S: Storage + 'static>(
 async fn stream_run_events<H: HttpExecutor + 'static, S: Storage + 'static>(
     State(state): State<Arc<AppState<H, S>>>,
     Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
+    let last_id: usize = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+
+    let replayed: Vec<(usize, RunEvent)> = state
+        .event_logs
+        .read()
+        .ok()
+        .and_then(|logs| logs.get(&run_id).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ev)| (idx + 1, ev))
+        .filter(|(seq, _)| *seq > last_id)
+        .collect();
+
+    let is_finished = replayed
+        .last()
+        .is_some_and(|(_, ev)| matches!(ev, RunEvent::RunCompleted { .. }))
+        || (last_id > 0 && replayed.is_empty() && state.event_logs.read().is_ok_and(|l| l.contains_key(&run_id)));
+
+    let replay_stream = stream::iter(replayed.into_iter().map(|(seq, ev)| {
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        Ok::<Event, Infallible>(Event::default().id(seq.to_string()).data(data))
+    }));
+
     let rx = state.channel_for(&run_id).subscribe();
-    let s = stream::unfold(rx, |mut rx| async move {
+    let live_stream = stream::unfold((rx, is_finished), |(mut rx, finished)| async move {
+        if finished {
+            return None;
+        }
         match rx.recv().await {
             Ok(ev) => {
                 let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                Some((Ok(Event::default().data(data)), rx))
+                let done = matches!(ev, RunEvent::RunCompleted { .. });
+                Some((Ok(Event::default().data(data)), (rx, done)))
             }
             Err(_) => None,
         }
     });
-    Sse::new(s).keep_alive(KeepAlive::default())
+
+    use futures::StreamExt;
+    Sse::new(replay_stream.chain(live_stream)).keep_alive(KeepAlive::default())
 }
 
 async fn receive_webhook<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -484,6 +526,7 @@ mod tests {
         assert_eq!(ctx_resp.status(), StatusCode::OK);
 
         let cancel_resp = app
+            .clone()
             .oneshot(
                 Request::post(format!(
                     "/api/v1/workspaces/acme/runs/{}/cancel",
@@ -495,6 +538,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+
+        // SSE replay with Last-Event-ID: 1 should skip the first event and replay remaining events.
+        let sse_resp = app
+            .oneshot(
+                Request::get(format!("/api/v1/runs/{}/events", triggered.run_id))
+                    .header("last-event-id", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let sse_body = axum::body::to_bytes(sse_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&sse_body);
+        assert!(sse_text.contains("id: 2"));
+        assert!(!sse_text.contains("id: 1\n"));
     }
 
     #[tokio::test]
