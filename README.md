@@ -21,7 +21,13 @@ cargo run -p salt-cli -- validate examples/signup_e2e.wf.yaml
 
 # Run a collection or workflow
 cargo run -p salt-cli -- run examples/hello.api.yaml --verbose
-cargo run -p salt-cli -- run examples/signup_e2e.wf.yaml --inputs '{"email":"bob@example.com"}' --json
+cargo run -p salt-cli -- run examples/signup_e2e.wf.yaml --inputs '{"email":"bob@example.com"}' --junit report.xml --json
+
+# Replay a recorded run offline without network access
+cargo run -p salt-cli -- replay examples/hello.api.yaml .salt/local/runs/<run_id>.json
+
+# Start the cloud HTTP + SSE server
+cargo run -p salt-server
 ```
 
 ## Workspace Crates
@@ -31,12 +37,15 @@ See [docs/architecture.md](docs/architecture.md) for the full system design and 
 - `salt-error` — Structured error codes (`TS-1000`–`TS-1899`) and CLI exit codes (`0`–`5`).
 - `salt-model` — Pure domain models, workflow AST, `RunEvent`, `RunState::fold`, `SecretString`.
 - `salt-expr` — `ScriptEngine` trait and sandboxed `RhaiEngine` with AST caching.
-- `salt-core` — `HttpExecutor` (`ReqwestExecutor`, `MockHttpExecutor`), `PolicyEnforcer`, `SecretStore`, `AssertionEvaluator`.
+- `salt-core` — `HttpExecutor` (`ReqwestExecutor`, `MockHttpExecutor`, `ReplayHttpExecutor`), `PolicyEnforcer` (SSRF + DNS check), `SecretStore` (`RedactingSecretStore`), `AssertionEvaluator`.
 - `salt-workflow` — Pure AST validator, topological IR compiler, and `ExecutionPlan` builder.
-- `salt-executor` — DAG `WorkflowExecutor` (Request, Script, Branch, Loop, Parallel, Delay, WaitFor, Assert) and `EventSink`s.
-- `salt-storage` — `Storage` trait (`FsStorage`, `InMemoryStorage`).
-- `salt-runner` — Unified Collection + Workflow `Runner` facade.
-- `salt-cli` — `salt` CLI binary.
+- `salt-executor` — DAG `WorkflowExecutor` (Request, Script, Branch, Loop, Parallel, Delay, WaitFor, Assert, Checkpoint + resume, SubWorkflow, Webhook), `WebhookBus`, and `EventSink`s (`RedactingEventSink`).
+- `salt-storage` — `Storage` trait (`FsStorage`, `InMemoryStorage`) and PostgreSQL schema migration (`crates/storage/migrations/0001_init.sql`).
+- `salt-runner` — Unified Collection + Workflow `Runner` facade and JUnit XML reporter.
+- `salt-server` — Axum HTTP + SSE + webhook server (`deploy/docker-compose.yml`).
+- `salt-worker` — `RunQueue` trait (`InMemoryRunQueue` with idempotency) and stateless `Worker`.
+- `salt-scheduler` — Interval/schedule dispatcher pushing due `RunJob`s to `RunQueue`.
+- `salt-cli` — `salt` CLI binary (`run`, `replay`, `validate`).
 
 ## Testing
 
