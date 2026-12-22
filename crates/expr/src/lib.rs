@@ -112,6 +112,15 @@ impl RhaiEngine {
         engine.set_max_map_size(100_000);
         engine.set_fail_on_invalid_map_property(false);
 
+        engine.register_fn("contains_str", |haystack: &str, needle: &str| -> bool {
+            haystack.contains(needle)
+        });
+        engine.register_fn("json_stringify", |val: Dynamic| -> String {
+            dynamic_to_json(&val)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+
         Self {
             engine,
             cache: RwLock::new(HashMap::new()),
@@ -306,5 +315,18 @@ mod tests {
         let scope = EvalScope::default();
         let val = engine.eval_value("env.nonexistent", &scope).expect("missing key");
         assert_eq!(val, Value::Null);
+    }
+
+    #[test]
+    fn utility_helpers_work_in_expressions() {
+        let engine = RhaiEngine::new();
+        let scope = EvalScope::default();
+        assert!(engine
+            .eval_bool(r#"contains_str("hello world", "world")"#, &scope)
+            .expect("contains_str"));
+        let s = engine
+            .eval_value(r#"json_stringify(#{ a: 1 })"#, &scope)
+            .expect("json_stringify");
+        assert!(s.as_str().unwrap().contains("\"a\":1"));
     }
 }

@@ -25,6 +25,9 @@ pub struct Collection {
     pub description: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Optional max concurrency for independent requests (default: sequential).
+    #[serde(default)]
+    pub concurrency: Option<usize>,
     #[serde(default)]
     pub environments: IndexMap<String, IndexMap<String, Value>>,
     #[serde(default)]

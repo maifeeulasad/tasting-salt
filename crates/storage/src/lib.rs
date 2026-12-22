@@ -211,6 +211,7 @@ mod tests {
             name: "demo".into(),
             description: None,
             base_url: None,
+            concurrency: None,
             environments: Default::default(),
             requests: vec![RequestSpec {
                 id: "r1".into(),

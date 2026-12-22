@@ -161,70 +161,160 @@ impl<H: HttpExecutor + 'static, S: Storage> Runner<H, S> {
         let mut step_results = Vec::with_capacity(col.requests.len());
         let mut any_failed = false;
 
-        for req in &col.requests {
-            sink.emit(&RunEvent::StepStarted {
-                run_id: run_id.clone(),
-                step_id: req.id.clone(),
-                attempt: 1,
-                timestamp: Utc::now(),
-            });
+        if let Some(limit) = col.concurrency.filter(|&c| c > 1) {
+            let sem = Arc::new(tokio::sync::Semaphore::new(limit));
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, req) in col.requests.iter().cloned().enumerate() {
+                let permit_sem = Arc::clone(&sem);
+                let http = Arc::clone(&self.http);
+                let engine = Arc::clone(&self.engine);
+                let secrets = Arc::clone(&self.secrets);
+                let assertions = Arc::clone(&self.assertions);
+                let sink = Arc::clone(&sink);
+                let run_id = run_id.clone();
+                let mut req_scope = scope.clone();
 
-            let step_start = Instant::now();
-            match run_request_spec_with(
-                req,
-                &mut scope,
-                &*self.http,
-                &*self.engine,
-                &*self.secrets,
-                &*self.assertions,
-            )
-            .await
-            {
-                Ok((output, outcomes, resp)) => {
-                    let duration_ms = step_start.elapsed().as_millis() as u64;
-                    let passed = outcomes.iter().all(|a| a.passed);
-                    if !passed {
-                        any_failed = true;
-                    }
-                    scope.steps.insert(req.id.clone(), output.clone());
-                    sink.emit(&RunEvent::StepCompleted {
+                set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await.expect("semaphore open");
+                    sink.emit(&RunEvent::StepStarted {
                         run_id: run_id.clone(),
                         step_id: req.id.clone(),
-                        duration_ms,
-                        output: output.clone(),
-                        assertions: outcomes.clone(),
+                        attempt: 1,
                         timestamp: Utc::now(),
                     });
-                    step_results.push(StepResult {
-                        step_id: req.id.clone(),
-                        passed,
-                        attempts: 1,
-                        duration_ms,
-                        output,
-                        assertions: outcomes,
-                        error: None,
-                        response: resp,
-                    });
-                }
-                Err(e) => {
+                    let step_start = Instant::now();
+                    let res = match run_request_spec_with(
+                        &req,
+                        &mut req_scope,
+                        &*http,
+                        &*engine,
+                        &*secrets,
+                        &*assertions,
+                    )
+                    .await
+                    {
+                        Ok((output, outcomes, resp)) => {
+                            let duration_ms = step_start.elapsed().as_millis() as u64;
+                            let passed = outcomes.iter().all(|a| a.passed);
+                            sink.emit(&RunEvent::StepCompleted {
+                                run_id,
+                                step_id: req.id.clone(),
+                                duration_ms,
+                                output: output.clone(),
+                                assertions: outcomes.clone(),
+                                timestamp: Utc::now(),
+                            });
+                            StepResult {
+                                step_id: req.id,
+                                passed,
+                                attempts: 1,
+                                duration_ms,
+                                output,
+                                assertions: outcomes,
+                                error: None,
+                                response: resp,
+                            }
+                        }
+                        Err(e) => {
+                            sink.emit(&RunEvent::StepFailed {
+                                run_id,
+                                step_id: req.id.clone(),
+                                error: e.to_string(),
+                                will_retry: false,
+                                timestamp: Utc::now(),
+                            });
+                            StepResult {
+                                step_id: req.id,
+                                passed: false,
+                                attempts: 1,
+                                duration_ms: step_start.elapsed().as_millis() as u64,
+                                output: Value::Null,
+                                assertions: vec![],
+                                error: Some(e.to_string()),
+                                response: None,
+                            }
+                        }
+                    };
+                    (idx, res)
+                });
+            }
+
+            let mut indexed = Vec::with_capacity(col.requests.len());
+            while let Some(joined) = set.join_next().await {
+                let (idx, res) = joined.map_err(|e| SaltError::internal(format!("join error: {e}")))?;
+                if !res.passed {
                     any_failed = true;
-                    sink.emit(&RunEvent::StepFailed {
-                        run_id: run_id.clone(),
-                        step_id: req.id.clone(),
-                        error: e.to_string(),
-                        will_retry: false,
-                        timestamp: Utc::now(),
-                    });
-                    step_results.push(StepResult {
-                        step_id: req.id.clone(),
-                        passed: false,
-                        attempts: 1,
-                        duration_ms: step_start.elapsed().as_millis() as u64,
-                        output: Value::Null,
-                        assertions: vec![],
-                        error: Some(e.to_string()),
-                        response: None,
-                    });
+                }
+                indexed.push((idx, res));
+            }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            step_results = indexed.into_iter().map(|(_, r)| r).collect();
+        } else {
+            for req in &col.requests {
+                sink.emit(&RunEvent::StepStarted {
+                    run_id: run_id.clone(),
+                    step_id: req.id.clone(),
+                    attempt: 1,
+                    timestamp: Utc::now(),
+                });
+
+                let step_start = Instant::now();
+                match run_request_spec_with(
+                    req,
+                    &mut scope,
+                    &*self.http,
+                    &*self.engine,
+                    &*self.secrets,
+                    &*self.assertions,
+                )
+                .await
+                {
+                    Ok((output, outcomes, resp)) => {
+                        let duration_ms = step_start.elapsed().as_millis() as u64;
+                        let passed = outcomes.iter().all(|a| a.passed);
+                        if !passed {
+                            any_failed = true;
+                        }
+                        scope.steps.insert(req.id.clone(), output.clone());
+                        sink.emit(&RunEvent::StepCompleted {
+                            run_id: run_id.clone(),
+                            step_id: req.id.clone(),
+                            duration_ms,
+                            output: output.clone(),
+                            assertions: outcomes.clone(),
+                            timestamp: Utc::now(),
+                        });
+                        step_results.push(StepResult {
+                            step_id: req.id.clone(),
+                            passed,
+                            attempts: 1,
+                            duration_ms,
+                            output,
+                            assertions: outcomes,
+                            error: None,
+                            response: resp,
+                        });
+                    }
+                    Err(e) => {
+                        any_failed = true;
+                        sink.emit(&RunEvent::StepFailed {
+                            run_id: run_id.clone(),
+                            step_id: req.id.clone(),
+                            error: e.to_string(),
+                            will_retry: false,
+                            timestamp: Utc::now(),
+                        });
+                        step_results.push(StepResult {
+                            step_id: req.id.clone(),
+                            passed: false,
+                            attempts: 1,
+                            duration_ms: step_start.elapsed().as_millis() as u64,
+                            output: Value::Null,
+                            assertions: vec![],
+                            error: Some(e.to_string()),
+                            response: None,
+                        });
+                    }
                 }
             }
         }
@@ -389,5 +479,53 @@ requests:
         let junit = to_junit_xml(&res);
         assert!(junit.contains("<testsuite name=\"Smoke\" tests=\"1\" failures=\"0\""));
         assert!(junit.contains("<testcase name=\"ping\""));
+    }
+
+    #[tokio::test]
+    async fn runner_concurrent_collection_preserves_order() {
+        let mock = Arc::new(MockHttpExecutor::new());
+        for i in 0..3 {
+            mock.push_response(RawResponse {
+                status: 200,
+                headers: IndexMap::new(),
+                body: format!(r#"{{"i":{i}}}"#),
+                latency_ms: 2,
+            });
+        }
+        let storage = Arc::new(InMemoryStorage::new());
+        let engine = Arc::new(RhaiEngine::new());
+        let runner = Runner::new(
+            mock,
+            storage,
+            engine.clone(),
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(DefaultAssertionEvaluator::new(engine)),
+            Arc::new(VecEventSink::new()),
+            "default",
+        );
+
+        let yaml = r#"
+api_version: salt/v1
+kind: Collection
+name: Concurrent
+concurrency: 2
+requests:
+  - id: r1
+    method: GET
+    url: https://example.com/1
+    assertions: [{ status: 200 }]
+  - id: r2
+    method: GET
+    url: https://example.com/2
+    assertions: [{ status: 200 }]
+  - id: r3
+    method: GET
+    url: https://example.com/3
+    assertions: [{ status: 200 }]
+"#;
+        let res = runner.run_yaml(yaml, None, &IndexMap::new()).await.unwrap();
+        assert!(res.is_success());
+        let ids: Vec<&str> = res.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "r3"]);
     }
 }

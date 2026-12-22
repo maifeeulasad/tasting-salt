@@ -240,7 +240,7 @@ fn escape_label(s: &str) -> String {
 }
 
 fn escape_comment(s: &str) -> String {
-    s.replace('\n', " ").replace('\r', " ")
+    s.replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
