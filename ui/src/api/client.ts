@@ -115,3 +115,39 @@ export async function fetchRunResult(
   }
   return res.json() as Promise<RunResult>;
 }
+
+export interface RunEventRecord {
+  event: string;
+  step_id?: string;
+  duration_ms?: number;
+  status?: string;
+  error?: string;
+  timestamp?: string;
+}
+
+export function subscribeRunEvents(
+  serverUrl: string,
+  runId: string,
+  onEvent: (ev: RunEventRecord) => void,
+): () => void {
+  if (typeof EventSource === 'undefined') {
+    return () => {};
+  }
+  const url = `${serverUrl.replace(/\/$/, '')}/api/v1/runs/${runId}/events`;
+  const source = new EventSource(url);
+  source.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data) as RunEventRecord;
+      onEvent(parsed);
+      if (parsed.event === 'run_completed') {
+        source.close();
+      }
+    } catch {
+      // ignore malformed SSE chunk
+    }
+  };
+  source.onerror = () => {
+    source.close();
+  };
+  return () => source.close();
+}

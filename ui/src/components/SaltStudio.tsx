@@ -8,10 +8,12 @@ import {
   Input,
   Layout,
   Row,
+  Select,
   Space,
   Table,
   Tabs,
   Tag,
+  Timeline,
   Typography,
   theme,
 } from 'antd';
@@ -25,8 +27,10 @@ import {
   fetchRunResult,
   isDesktopRuntime,
   renderMermaid,
+  subscribeRunEvents,
   triggerRun,
   validateYaml,
+  type RunEventRecord,
   type RunResult,
   type StepResult,
 } from '../api/client';
@@ -50,6 +54,39 @@ requests:
         exists: true
 `;
 
+const WORKFLOW_YAML = `api_version: salt/v1
+kind: Workflow
+id: signup_e2e
+name: E2E Signup Workflow
+version: 1
+inputs:
+  - name: email
+    default: alice@example.com
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: create_user
+    type: request
+    request:
+      id: req_create
+      method: POST
+      url: "{{ env.base_url }}/post"
+      body:
+        type: json
+        value:
+          email: "{{ inputs.email }}"
+      assertions:
+        - status: 200
+  - id: verify
+    type: assert
+    assertions:
+      - expr: steps.create_user.response.status == 200
+edges:
+  - from: create_user
+    to: verify
+`;
+
 export default function SaltStudio(): React.ReactElement {
   const [serverUrl, setServerUrl] = useState('http://localhost:8080');
   const [workspace, setWorkspace] = useState('default');
@@ -58,6 +95,7 @@ export default function SaltStudio(): React.ReactElement {
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [runResult, setRunResult] = useState<RunResult | null>(null);
+  const [events, setEvents] = useState<RunEventRecord[]>([]);
   const [mermaidText, setMermaidText] = useState<string>('');
 
   const desktop = isDesktopRuntime();
@@ -81,12 +119,16 @@ export default function SaltStudio(): React.ReactElement {
   const handleRun = async () => {
     setLoading(true);
     setStatusMsg(null);
+    setEvents([]);
     try {
       const res = await triggerRun(serverUrl, workspace, yaml, apiKey || undefined);
       if ('steps' in res) {
         setRunResult(res);
         setStatusMsg({ type: res.status === 'succeeded' ? 'success' : 'error', text: `Run ${res.run_id}: ${res.status}` });
       } else {
+        subscribeRunEvents(serverUrl, res.run_id, (ev) => {
+          setEvents((prev) => [...prev, ev]);
+        });
         const full = await fetchRunResult(serverUrl, workspace, res.run_id, apiKey || undefined);
         setRunResult(full);
         setStatusMsg({ type: full.status === 'succeeded' ? 'success' : 'error', text: `Run ${full.run_id}: ${full.status}` });
@@ -180,7 +222,22 @@ export default function SaltStudio(): React.ReactElement {
 
             <Row gutter={16}>
               <Col xs={24} lg={12}>
-                <Card title="Collection / Workflow YAML (salt/v1)" size="small">
+                <Card
+                  title="Collection / Workflow YAML (salt/v1)"
+                  size="small"
+                  extra={
+                    <Select
+                      size="small"
+                      defaultValue="collection"
+                      style={{ width: 170 }}
+                      onChange={(val) => setYaml(val === 'workflow' ? WORKFLOW_YAML : DEFAULT_YAML)}
+                      options={[
+                        { value: 'collection', label: 'Preset: Collection' },
+                        { value: 'workflow', label: 'Preset: Workflow' },
+                      ]}
+                    />
+                  }
+                >
                   <Input.TextArea
                     rows={18}
                     value={yaml}
@@ -211,6 +268,28 @@ export default function SaltStudio(): React.ReactElement {
                           </Space>
                         ) : (
                           <Text type="secondary">Click Run to execute the collection or workflow.</Text>
+                        ),
+                      },
+                      {
+                        key: 'events',
+                        label: `SSE Events (${events.length})`,
+                        children: events.length > 0 ? (
+                          <Timeline
+                            items={events.map((ev, idx) => ({
+                              key: idx,
+                              color: ev.event === 'step_failed' ? 'red' : 'blue',
+                              children: (
+                                <Text>
+                                  <Text strong>{ev.event}</Text>
+                                  {ev.step_id ? ` — ${ev.step_id}` : ''}
+                                  {ev.duration_ms !== undefined ? ` (${ev.duration_ms} ms)` : ''}
+                                  {ev.error ? `: ${ev.error}` : ''}
+                                </Text>
+                              ),
+                            }))}
+                          />
+                        ) : (
+                          <Text type="secondary">Live SSE events will stream here during a server run.</Text>
                         ),
                       },
                       {
