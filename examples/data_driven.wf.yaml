@@ -1,0 +1,36 @@
+api_version: salt/v1
+kind: Workflow
+id: data_driven_csv
+name: Data-Driven CSV Test
+version: 1
+inputs:
+  - name: csv_data
+    required: false
+    default: |
+      email,role
+      alice@example.com,admin
+      bob@example.com,user
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: iterate_users
+    type: loop
+    over: parse_csv(inputs.csv_data)
+    max_iterations: 50
+    steps:
+      - id: post_row
+        type: request
+        request:
+          id: req_post_row
+          method: POST
+          url: "{{ env.base_url }}/post"
+          body:
+            type: json
+            value:
+              email: "{{ loop_ctx.item.email }}"
+              role: "{{ loop_ctx.item.role }}"
+          assertions:
+            - status: 200
+            - jsonpath: $.json.email
+              exists: true

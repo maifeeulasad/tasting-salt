@@ -120,6 +120,7 @@ impl RhaiEngine {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|_| "null".to_string())
         });
+        engine.register_fn("parse_csv", parse_csv_to_dynamic);
 
         Self {
             engine,
@@ -237,6 +238,26 @@ fn dynamic_to_json(val: &Dynamic) -> Result<Value> {
     from_dynamic(val).map_err(|e| SaltError::expr_eval(format!("result conversion error: {e}")))
 }
 
+fn parse_csv_to_dynamic(csv: &str) -> rhai::Array {
+    let mut lines = csv.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header_line) = lines.next() else {
+        return rhai::Array::new();
+    };
+    let headers: Vec<&str> = header_line.split(',').map(str::trim).collect();
+    let mut rows = rhai::Array::new();
+
+    for line in lines {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        let mut map = Map::new();
+        for (idx, h) in headers.iter().enumerate() {
+            let val = cols.get(idx).copied().unwrap_or("");
+            map.insert((*h).into(), Dynamic::from(val.to_string()));
+        }
+        rows.push(Dynamic::from_map(map));
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +349,20 @@ mod tests {
             .eval_value(r#"json_stringify(#{ a: 1 })"#, &scope)
             .expect("json_stringify");
         assert!(s.as_str().unwrap().contains("\"a\":1"));
+    }
+
+    #[test]
+    fn parse_csv_parses_headers_and_rows() {
+        let engine = RhaiEngine::new();
+        let mut scope = EvalScope::default();
+        scope
+            .inputs
+            .insert("csv".into(), json!("email,role\nalice@ex.com,admin\nbob@ex.com,user"));
+
+        let rows = engine
+            .eval_value("parse_csv(inputs.csv)", &scope)
+            .expect("parse_csv");
+        assert_eq!(rows[0]["email"], json!("alice@ex.com"));
+        assert_eq!(rows[1]["role"], json!("user"));
     }
 }
