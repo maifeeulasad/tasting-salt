@@ -32,6 +32,42 @@ cargo run -p salt-cli -- replay examples/hello.api.yaml .salt/local/runs/<run_id
 cargo run -p salt-server
 ```
 
+### Docker
+
+Three images are published from `main` on each push to both **GHCR** and
+**Docker Hub** (when `DOCKERHUB_TOKEN` is set on the repo), tagged with
+`latest`, the commit SHA, and any semver tag:
+
+| Image | Dockerfile | Entrypoint |
+| ----- | ---------- | ---------- |
+| `ghcr.io/maifeeulasad/tasting-salt/salt` | [deploy/cli.Dockerfile](deploy/cli.Dockerfile) | `salt` CLI |
+| `ghcr.io/maifeeulasad/tasting-salt/salt-server` | [deploy/server.Dockerfile](deploy/server.Dockerfile) | Axum HTTP + SSE server |
+| `ghcr.io/maifeeulasad/tasting-salt/salt-worker` | [deploy/worker.Dockerfile](deploy/worker.Dockerfile) | Queue consumer |
+
+Run the CLI directly against YAML on your machine:
+
+```bash
+docker run --rm -v "$PWD:/work" \
+  ghcr.io/maifeeulasad/tasting-salt/salt:latest \
+  validate examples/hello.api.yaml
+
+docker run --rm -v "$PWD:/work" \
+  ghcr.io/maifeeulasad/tasting-salt/salt:latest \
+  run examples/signup_e2e.wf.yaml --json
+```
+
+Or spin the full stack (server + Postgres + Redis) with Docker Compose:
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build
+# server is now on http://localhost:8080
+```
+
+The CI workflow (`.github/workflows/docker.yml`) builds all three
+images in a matrix, pushes them to GHCR and Docker Hub, and then runs
+`salt validate` on every file under `examples/**` using the freshly
+published CLI image as a post-publish smoke test.
+
 ### Studio UI (Astro + React)
 
 ```bash

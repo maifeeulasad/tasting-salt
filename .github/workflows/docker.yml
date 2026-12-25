@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - "deploy/server.Dockerfile"
+      - "deploy/cli.Dockerfile"
+      - "deploy/worker.Dockerfile"
       - ".dockerignore"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -23,13 +25,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  server:
+  build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: salt-server
+            dockerfile: deploy/server.Dockerfile
+            dockerhub_var: DOCKERHUB_IMAGE
+            default_dh_image: docker.io/maifeeulasad/salt-server
+            build_args: |
+              FEATURES=postgres
+          - component: salt-worker
+            dockerfile: deploy/worker.Dockerfile
+            dockerhub_var: DOCKERHUB_WORKER_IMAGE
+            default_dh_image: docker.io/maifeeulasad/salt-worker
+            build_args: ""
+          - component: salt
+            dockerfile: deploy/cli.Dockerfile
+            dockerhub_var: DOCKERHUB_CLI_IMAGE
+            default_dh_image: docker.io/maifeeulasad/salt
+            build_args: ""
     env:
-      GHCR_IMAGE: ghcr.io/${{ github.repository }}/salt-server
-      # DOCKERHUB_IMAGE expands to docker.io/<DOCKERHUB_USERNAME>/salt-server.
-      # Defined via a repo variable so a fork can override it without editing YAML.
-      DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'docker.io/maifeeulasad/salt-server' }}
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+      DOCKERHUB_IMAGE: ${{ vars[matrix.dockerhub_var] || matrix.default_dh_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -61,7 +81,7 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "images=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
             if [ "${{ github.event_name }}" != "pull_request" ]; then
-              echo "::notice::DOCKERHUB_TOKEN not set — skipping Docker Hub push"
+              echo "::notice::DOCKERHUB_TOKEN not set — skipping Docker Hub push for ${{ matrix.component }}"
             fi
           fi
 
@@ -76,9 +96,6 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          # One `images:` block tags both registries in lock-step. When Docker
-          # Hub credentials are absent the `dh` step drops that line so the
-          # push doesn't try to upload to an unauthenticated registry.
           images: ${{ steps.dh.outputs.images }}
           tags: |
             type=ref,event=branch
@@ -92,13 +109,34 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/server.Dockerfile
-          build-args: |
-            FEATURES=postgres
+          file: ${{ matrix.dockerfile }}
+          build-args: ${{ matrix.build_args }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
           # Linux amd64 for now; add arm64 once an ARM runner is wired up.
           platforms: linux/amd64
+
+  smoke-test-cli:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate examples via the published CLI image
+        env:
+          CLI_IMAGE: ghcr.io/${{ github.repository }}/salt
+          TAG: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "${CLI_IMAGE}:${TAG}"
+          shopt -s globstar nullglob
+          for f in examples/**/*.yaml examples/**/*.yml; do
+            echo "::group::validate ${f}"
+            docker run --rm -v "${PWD}:/work" -w /work \
+              "${CLI_IMAGE}:${TAG}" validate "$f"
+            echo "::endgroup::"
+          done
