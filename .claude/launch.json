@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "salt-server",
+      "runtimeExecutable": "cargo",
+      "runtimeArgs": ["run", "-q", "-p", "salt-server"],
+      "port": 8080
+    },
+    {
+      "name": "salt-studio",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["--dir", "ui", "dev", "--host"],
+      "port": 4321
+    }
+  ]
+}

@@ -23,6 +23,7 @@ salt-executor.workspace = true
 salt-storage.workspace = true
 salt-runner.workspace = true
 axum.workspace = true
+tower-http = { workspace = true }
 futures.workspace = true
 indexmap.workspace = true
 serde.workspace = true

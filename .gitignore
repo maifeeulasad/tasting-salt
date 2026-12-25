@@ -10,3 +10,4 @@ Cargo.lock
 /ui/dist/
 /ui/.astro/
 .pnpm-store/
+.salt-server/

@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
+use tower_http::cors::{Any, CorsLayer};
 
 /// Shared server state parameterized over [`HttpExecutor`] and [`Storage`].
 pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
@@ -224,6 +225,12 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
             auth::require_api_key,
         ))
         .layer(axum::middleware::from_fn(trace::trace_requests))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
         .with_state(state)
 }
 
