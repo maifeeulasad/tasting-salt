@@ -30,6 +30,18 @@ pub trait Storage: Send + Sync {
     async fn load_workflow(&self, workspace_id: &str, id: &str) -> Result<Workflow>;
     async fn save_run(&self, workspace_id: &str, result: &RunResult) -> Result<()>;
     async fn load_run(&self, workspace_id: &str, run_id: &RunId) -> Result<RunResult>;
+
+    /// Lists available version numbers for a stored collection.
+    async fn list_collection_versions(&self, workspace_id: &str, name: &str) -> Result<Vec<u32>> {
+        let _ = self.load_collection(workspace_id, name).await?;
+        Ok(vec![1])
+    }
+
+    /// Lists available version numbers for a stored workflow.
+    async fn list_workflow_versions(&self, workspace_id: &str, id: &str) -> Result<Vec<u32>> {
+        let wf = self.load_workflow(workspace_id, id).await?;
+        Ok(vec![wf.version])
+    }
 }
 
 /// Thread-safe in-memory [`Storage`] implementation for tests and ephemeral CLI runs.

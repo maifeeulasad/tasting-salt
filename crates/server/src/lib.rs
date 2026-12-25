@@ -180,12 +180,20 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
             get(load_collection::<H, S>),
         )
         .route(
+            "/api/v1/workspaces/{ws}/collections/{name}/versions",
+            get(list_collection_versions::<H, S>),
+        )
+        .route(
             "/api/v1/workspaces/{ws}/workflows",
             post(save_workflow::<H, S>),
         )
         .route(
             "/api/v1/workspaces/{ws}/workflows/{id}",
             get(load_workflow::<H, S>),
+        )
+        .route(
+            "/api/v1/workspaces/{ws}/workflows/{id}/versions",
+            get(list_workflow_versions::<H, S>),
         )
         .route(
             "/api/v1/workspaces/{ws}/workflows/{id}/mermaid",
@@ -240,6 +248,14 @@ async fn load_collection<H: HttpExecutor + 'static, S: Storage + 'static>(
     Ok(Json(col))
 }
 
+async fn list_collection_versions<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, name)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let versions = state.storage.list_collection_versions(&ws, &name).await?;
+    Ok(Json(json!({ "name": name, "versions": versions })))
+}
+
 async fn save_workflow<H: HttpExecutor + 'static, S: Storage + 'static>(
     State(state): State<Arc<AppState<H, S>>>,
     Path(ws): Path<String>,
@@ -257,6 +273,14 @@ async fn load_workflow<H: HttpExecutor + 'static, S: Storage + 'static>(
 ) -> std::result::Result<Json<Workflow>, ApiError> {
     let wf = state.storage.load_workflow(&ws, &id).await?;
     Ok(Json(wf))
+}
+
+async fn list_workflow_versions<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, id)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let versions = state.storage.list_workflow_versions(&ws, &id).await?;
+    Ok(Json(json!({ "id": id, "versions": versions })))
 }
 
 async fn workflow_mermaid<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -660,6 +684,40 @@ mod tests {
             mock.recorded_requests()[0].headers.get("x-api-key"),
             Some(&"tok_live_xyz".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn collection_and_workflow_versions_endpoints_work() {
+        let app = build_router(Arc::new(AppState::new(
+            Arc::new(MockHttpExecutor::new()),
+            Arc::new(InMemoryStorage::new()),
+        )));
+
+        let col_json = json!({
+            "name": "DemoCol",
+            "requests": []
+        });
+        let save_col = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/collections")
+                    .header("content-type", "application/json")
+                    .body(Body::from(col_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_col.status(), StatusCode::CREATED);
+
+        let vers_resp = app
+            .oneshot(
+                Request::get("/api/v1/workspaces/acme/collections/DemoCol/versions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vers_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
