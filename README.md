@@ -9,8 +9,10 @@ A fast, git-native API testing and lightweight workflow orchestration engine bui
 - **Compiler-style workflow pipeline**: `YAML -> AST -> Validate -> WorkflowIR (topological sort + cycle detection) -> ExecutionPlan -> Executor`.
 - **Sandboxed Rhai scripting**: Operation-budgeted expressions (`{{ env.base_url }}/users`) and pre/post/script blocks.
 - **Structured assertions**: Status, headers, JSONPath (`$.user.id`), latency bounds, and Rhai expressions.
-- **Security by design**: `SecretString` redaction and `SsrfPolicyEnforcer` (`--strict-ssrf`).
+- **Security by design**: `SecretString` redaction, `SsrfPolicyEnforcer` (`--strict-ssrf`), and pluggable `SecretStore` backends (`EnvSecretStore`, `FileSecretStore` dotenv, `PrefixedSecretStore` for `vault:`/`env:` refs).
 - **Event sourcing**: Append-only `RunEvent` stream with deterministic `RunState::fold`.
+- **Scheduler**: Interval and standard cron expressions via `ScheduleSpec { interval_secs | cron }`.
+- **Studio UI**: Astro + React + Ant Design studio with a draggable SVG **WorkflowCanvas** — parses workflow YAML, auto-lays-out the DAG, edits step/edge properties, and round-trips losslessly back to YAML.
 
 ## Quickstart
 
@@ -30,6 +32,20 @@ cargo run -p salt-cli -- replay examples/hello.api.yaml .salt/local/runs/<run_id
 cargo run -p salt-server
 ```
 
+### Studio UI (Astro + React)
+
+```bash
+cd ui
+pnpm install
+pnpm dev     # local dev server with hot reload
+pnpm build   # static build consumed by salt-server and the Tauri desktop shell
+```
+
+The Studio exposes a **Canvas** tab backed by `WorkflowCanvas`: drop in workflow
+YAML, drag nodes around, click to edit a step's id/type, add or remove steps
+and edges, and click **Apply to YAML** to push edits back into the editor
+(round-trip preserves every per-step field the visual editor does not display).
+
 ## Workspace Crates
 
 See [docs/architecture.md](docs/architecture.md) for the full system design and crate dependency graph.
@@ -44,7 +60,7 @@ See [docs/architecture.md](docs/architecture.md) for the full system design and 
 - `salt-runner` — Unified Collection + Workflow `Runner` facade and JUnit XML reporter.
 - `salt-server` — Axum HTTP + SSE + webhook server (`deploy/docker-compose.yml`).
 - `salt-worker` — `RunQueue` trait (`InMemoryRunQueue` with idempotency) and stateless `Worker`.
-- `salt-scheduler` — Interval/schedule dispatcher pushing due `RunJob`s to `RunQueue`.
+- `salt-scheduler` — Interval **and cron** schedule dispatcher pushing due `RunJob`s to `RunQueue`.
 - `salt-cli` — `salt` CLI binary (`run`, `replay`, `validate`).
 
 ## Testing

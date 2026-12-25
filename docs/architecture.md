@@ -30,6 +30,11 @@ Tasting Salt is a Rust-based API testing and lightweight workflow orchestration 
    - Sandboxed **Rhai** expressions/scripts with operation and depth budgets (no filesystem/network access).
    - `SecretString` redacts values in `Debug`/`Display` and at `EventSink` boundaries.
    - `PolicyEnforcer` (`SsrfPolicyEnforcer`) blocks loopback, RFC1918, link-local, and cloud metadata IPs in hosted/strict mode.
+   - Pluggable `SecretStore` backends: `EnvSecretStore`, `FileSecretStore` (dotenv-style), and `PrefixedSecretStore` that dispatches `env:`/`vault:` refs to registered backends.
+6. **Scheduling**:
+   `salt-scheduler` accepts both a fixed `interval_secs` tick and standard cron expressions (via the `cron` crate). Invalid expressions are rejected at `add_schedule` time, before any run is enqueued.
+7. **Studio UI**:
+   `ui/` is an Astro + React + Ant Design app. `SaltStudio` hosts a `WorkflowCanvas` component that parses `salt/v1` Workflow YAML client-side (`yaml` package), lays out the DAG by longest-path layering, and lets users drag nodes, edit step id/type, and add or remove steps and edges. `serializeWorkflow` round-trips edits back to YAML while preserving every per-step field the visual editor does not expose.
 
 ## 2. Crate Dependency Graph (Strictly Acyclic)
 
