@@ -9,3 +9,4 @@ Cargo.lock
 /ui/node_modules/
 /ui/dist/
 /ui/.astro/
+.pnpm-store/
