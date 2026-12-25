@@ -307,6 +307,7 @@ export default function SaltStudio(): React.ReactElement {
                             yaml={yaml}
                             selectedStepId={selectedStepId}
                             onSelectStep={setSelectedStepId}
+                            onYamlChange={setYaml}
                           />
                         ),
                       },

@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useRef, useCallback, useEffect } from 'react';
-import { Alert, Button, Space, Tag, Typography } from 'antd';
-import { parse as parseYaml } from 'yaml';
+import { Alert, Button, Col, Input, Row, Select, Space, Tag, Typography } from 'antd';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 const { Text } = Typography;
 
@@ -22,7 +22,23 @@ export interface WorkflowGraph {
   name?: string;
   steps: WorkflowStepLite[];
   edges: WorkflowEdgeLite[];
+  /** Original parsed document — preserved so round-trip keeps unrelated fields. */
+  raw: Record<string, unknown>;
 }
+
+const STEP_TYPES = [
+  'request',
+  'script',
+  'branch',
+  'loop',
+  'parallel',
+  'delay',
+  'wait_for',
+  'assert',
+  'subworkflow',
+  'checkpoint',
+  'webhook',
+];
 
 /**
  * Parses salt/v1 Workflow YAML into a lightweight graph usable by the canvas.
@@ -56,7 +72,27 @@ export function parseWorkflowYaml(yaml: string): WorkflowGraph | null {
     name: typeof doc.name === 'string' ? (doc.name as string) : undefined,
     steps,
     edges,
+    raw: doc,
   };
+}
+
+/**
+ * Serializes a graph back to YAML, preserving unknown top-level fields and
+ * per-step fields the editor does not expose.
+ */
+export function serializeWorkflow(graph: WorkflowGraph): string {
+  const out: Record<string, unknown> = { ...graph.raw };
+  out.steps = graph.steps.map((s) => ({
+    ...s.raw,
+    id: s.id,
+    type: s.type,
+  }));
+  out.edges = graph.edges.map((e) => {
+    const base: Record<string, unknown> = { from: e.from, to: e.to };
+    if (e.guard !== undefined && e.guard !== '') base.guard = e.guard;
+    return base;
+  });
+  return stringifyYaml(out);
 }
 
 interface Position {
@@ -87,13 +123,11 @@ function computeLayers(graph: WorkflowGraph): Map<string, number> {
     }
     const predLayers = preds.map((p) => layer.get(p));
     if (predLayers.some((l) => l === undefined)) {
-      // Not all parents assigned yet; defer.
       stack.push(step);
       continue;
     }
     layer.set(step.id, Math.max(...(predLayers as number[])) + 1);
   }
-  // Any unresolved (cycles) pin at 0.
   graph.steps.forEach((s) => {
     if (!layer.has(s.id)) layer.set(s.id, 0);
   });
@@ -143,13 +177,15 @@ interface Props {
   yaml: string;
   onSelectStep?: (stepId: string | null) => void;
   selectedStepId?: string | null;
+  /** When provided, enables property-editor round-trip: Apply replaces parent YAML. */
+  onYamlChange?: (yaml: string) => void;
 }
 
 const NODE_W = 170;
 const NODE_H = 64;
 
-export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId }: Props): React.ReactElement {
-  const graph = useMemo(() => {
+export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId, onYamlChange }: Props): React.ReactElement {
+  const parsed = useMemo(() => {
     try {
       return parseWorkflowYaml(yaml);
     } catch {
@@ -157,9 +193,18 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId }: P
     }
   }, [yaml]);
 
-  const initialPositions = useMemo(() => (graph ? autoLayout(graph, NODE_W, NODE_H) : new Map<string, Position>()), [graph]);
+  const [workingGraph, setWorkingGraph] = useState<WorkflowGraph | null>(parsed);
+  useEffect(() => {
+    setWorkingGraph(parsed);
+  }, [parsed]);
+
+  const initialPositions = useMemo(
+    () => (workingGraph ? autoLayout(workingGraph, NODE_W, NODE_H) : new Map<string, Position>()),
+    // Recompute layout when step set changes; moving a node preserves layout within the same step set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workingGraph?.steps.map((s) => s.id).join('|'), workingGraph?.edges.map((e) => `${e.from}->${e.to}`).join('|')],
+  );
   const [positions, setPositions] = useState<Map<string, Position>>(initialPositions);
-  // Reset layout when the parsed graph identity changes (new YAML).
   useEffect(() => {
     setPositions(initialPositions);
   }, [initialPositions]);
@@ -204,9 +249,36 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId }: P
     dragState.current = null;
   }, []);
 
-  const resetLayout = () => setPositions(autoLayout(graph!, NODE_W, NODE_H));
+  const resetLayout = () => {
+    if (workingGraph) setPositions(autoLayout(workingGraph, NODE_W, NODE_H));
+  };
 
-  if (!graph) {
+  const applyEdits = () => {
+    if (workingGraph && onYamlChange) {
+      onYamlChange(serializeWorkflow(workingGraph));
+    }
+  };
+
+  const updateSelectedStep = (patch: Partial<Pick<WorkflowStepLite, 'id' | 'type'>>) => {
+    setWorkingGraph((prev) => {
+      if (!prev || !selectedStepId) return prev;
+      const steps = prev.steps.map((s) => (s.id === selectedStepId ? { ...s, ...patch } : s));
+      let edges = prev.edges;
+      if (patch.id && patch.id !== selectedStepId) {
+        edges = prev.edges.map((e) => ({
+          from: e.from === selectedStepId ? patch.id! : e.from,
+          to: e.to === selectedStepId ? patch.id! : e.to,
+          guard: e.guard,
+        }));
+      }
+      return { ...prev, steps, edges };
+    });
+    if (patch.id && patch.id !== selectedStepId) {
+      onSelectStep?.(patch.id);
+    }
+  };
+
+  if (!workingGraph) {
     return (
       <Alert
         type="info"
@@ -217,97 +289,134 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId }: P
     );
   }
 
-  if (graph.steps.length === 0) {
+  if (workingGraph.steps.length === 0) {
     return <Alert type="warning" showIcon message="Workflow has no steps yet." />;
   }
 
-  // Compute SVG bounds.
   const maxX = Math.max(...Array.from(positions.values()).map((p) => p.x + NODE_W), 400);
   const maxY = Math.max(...Array.from(positions.values()).map((p) => p.y + NODE_H), 300);
 
+  const selected = workingGraph.steps.find((s) => s.id === selectedStepId) ?? null;
+  const dirty = parsed ? JSON.stringify(parsed.steps.map((s) => [s.id, s.type])) !== JSON.stringify(workingGraph.steps.map((s) => [s.id, s.type])) : false;
+
   return (
     <Space direction="vertical" style={{ width: '100%' }} size="small">
-      <Space>
+      <Space wrap>
         <Button size="small" onClick={resetLayout}>Auto-layout</Button>
+        {onYamlChange && (
+          <Button size="small" type="primary" disabled={!dirty} onClick={applyEdits}>
+            Apply to YAML
+          </Button>
+        )}
         <Text type="secondary">
-          {graph.steps.length} step(s), {graph.edges.length} edge(s). Drag nodes to reposition.
+          {workingGraph.steps.length} step(s), {workingGraph.edges.length} edge(s). Drag nodes to reposition; click to select.
         </Text>
       </Space>
-      <div style={{ border: '1px solid #303030', borderRadius: 4, overflow: 'auto', background: '#141414' }}>
-        <svg
-          ref={svgRef}
-          width={maxX + 40}
-          height={maxY + 40}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          style={{ display: 'block', userSelect: 'none' }}
-        >
-          <defs>
-            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
-              <path d="M0,0 L10,5 L0,10 z" fill="#8c8c8c" />
-            </marker>
-          </defs>
 
-          {/* edges */}
-          {graph.edges.map((edge, idx) => {
-            const from = positions.get(edge.from);
-            const to = positions.get(edge.to);
-            if (!from || !to) return null;
-            const x1 = from.x + NODE_W;
-            const y1 = from.y + NODE_H / 2;
-            const x2 = to.x;
-            const y2 = to.y + NODE_H / 2;
-            const midX = (x1 + x2) / 2;
-            const path = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
-            return (
-              <g key={`edge-${idx}`}>
-                <path d={path} fill="none" stroke="#8c8c8c" strokeWidth={1.5} markerEnd="url(#arrow)" />
-                {edge.guard && (
-                  <text x={midX} y={(y1 + y2) / 2 - 6} fill="#faad14" fontSize={10} textAnchor="middle">
-                    {edge.guard.length > 24 ? `${edge.guard.slice(0, 22)}…` : edge.guard}
-                  </text>
-                )}
-              </g>
-            );
-          })}
+      <Row gutter={12}>
+        <Col xs={24} md={selected ? 16 : 24}>
+          <div style={{ border: '1px solid #303030', borderRadius: 4, overflow: 'auto', background: '#141414' }}>
+            <svg
+              ref={svgRef}
+              width={maxX + 40}
+              height={maxY + 40}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              style={{ display: 'block', userSelect: 'none' }}
+            >
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+                  <path d="M0,0 L10,5 L0,10 z" fill="#8c8c8c" />
+                </marker>
+              </defs>
 
-          {/* nodes */}
-          {graph.steps.map((step) => {
-            const pos = positions.get(step.id) ?? { x: 0, y: 0 };
-            const color = colorForType(step.type);
-            const selected = step.id === selectedStepId;
-            return (
-              <g
-                key={step.id}
-                transform={`translate(${pos.x}, ${pos.y})`}
-                onPointerDown={(ev) => onPointerDown(ev, step.id)}
-                style={{ cursor: 'grab' }}
-              >
-                <rect
-                  width={NODE_W}
-                  height={NODE_H}
-                  rx={8}
-                  ry={8}
-                  fill="#1f1f1f"
-                  stroke={selected ? '#1677ff' : color}
-                  strokeWidth={selected ? 3 : 1.5}
-                />
-                <rect width={6} height={NODE_H} rx={2} ry={2} fill={color} />
-                <text x={16} y={22} fill="#fff" fontSize={13} fontWeight={600}>
-                  {step.id.length > 22 ? `${step.id.slice(0, 20)}…` : step.id}
-                </text>
-                <text x={16} y={42} fill="#bfbfbf" fontSize={11}>
-                  {step.type}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-      </div>
+              {workingGraph.edges.map((edge, idx) => {
+                const from = positions.get(edge.from);
+                const to = positions.get(edge.to);
+                if (!from || !to) return null;
+                const x1 = from.x + NODE_W;
+                const y1 = from.y + NODE_H / 2;
+                const x2 = to.x;
+                const y2 = to.y + NODE_H / 2;
+                const midX = (x1 + x2) / 2;
+                const path = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+                return (
+                  <g key={`edge-${idx}`}>
+                    <path d={path} fill="none" stroke="#8c8c8c" strokeWidth={1.5} markerEnd="url(#arrow)" />
+                    {edge.guard && (
+                      <text x={midX} y={(y1 + y2) / 2 - 6} fill="#faad14" fontSize={10} textAnchor="middle">
+                        {edge.guard.length > 24 ? `${edge.guard.slice(0, 22)}…` : edge.guard}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
 
-      {selectedStepId && (
-        <Tag color="blue">Selected: {selectedStepId}</Tag>
-      )}
+              {workingGraph.steps.map((step) => {
+                const pos = positions.get(step.id) ?? { x: 0, y: 0 };
+                const color = colorForType(step.type);
+                const isSelected = step.id === selectedStepId;
+                return (
+                  <g
+                    key={step.id}
+                    transform={`translate(${pos.x}, ${pos.y})`}
+                    onPointerDown={(ev) => onPointerDown(ev, step.id)}
+                    style={{ cursor: 'grab' }}
+                  >
+                    <rect
+                      width={NODE_W}
+                      height={NODE_H}
+                      rx={8}
+                      ry={8}
+                      fill="#1f1f1f"
+                      stroke={isSelected ? '#1677ff' : color}
+                      strokeWidth={isSelected ? 3 : 1.5}
+                    />
+                    <rect width={6} height={NODE_H} rx={2} ry={2} fill={color} />
+                    <text x={16} y={22} fill="#fff" fontSize={13} fontWeight={600}>
+                      {step.id.length > 22 ? `${step.id.slice(0, 20)}…` : step.id}
+                    </text>
+                    <text x={16} y={42} fill="#bfbfbf" fontSize={11}>
+                      {step.type}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        </Col>
+
+        {selected && (
+          <Col xs={24} md={8}>
+            <div style={{ border: '1px solid #303030', borderRadius: 4, padding: 12, background: '#1f1f1f' }}>
+              <Space direction="vertical" style={{ width: '100%' }} size="small">
+                <Tag color="blue">Selected: {selected.id}</Tag>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>Step ID</Text>
+                  <Input
+                    size="small"
+                    value={selected.id}
+                    onChange={(e) => updateSelectedStep({ id: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>Type</Text>
+                  <Select
+                    size="small"
+                    style={{ width: '100%' }}
+                    value={selected.type}
+                    onChange={(val) => updateSelectedStep({ type: val })}
+                    options={STEP_TYPES.map((t) => ({ value: t, label: t }))}
+                  />
+                </div>
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  Edits stay local until you click <b>Apply to YAML</b>. All step fields the editor does not show are preserved on round-trip.
+                </Text>
+              </Space>
+            </div>
+          </Col>
+        )}
+      </Row>
     </Space>
   );
 }
