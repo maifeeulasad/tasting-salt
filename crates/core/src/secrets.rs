@@ -131,6 +131,101 @@ impl SecretStore for RedactingSecretStore {
     }
 }
 
+/// File-backed [`SecretStore`] reading `KEY=VALUE` lines from a dotenv-style file.
+///
+/// Lines beginning with `#` and blank lines are ignored. Values may be optionally
+/// double-quoted. The file is loaded once at construction time; mutations after
+/// that are not observed. Intended for local development and CI, not production.
+#[derive(Debug)]
+pub struct FileSecretStore {
+    entries: HashMap<String, String>,
+}
+
+impl FileSecretStore {
+    /// Loads a dotenv-style file from `path`.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
+            SaltError::secret(format!(
+                "failed to read secrets file `{}`: {e}",
+                path.as_ref().display()
+            ))
+        })?;
+        let mut entries = HashMap::new();
+        for (lineno, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                return Err(SaltError::secret(format!(
+                    "malformed secret on line {} of `{}`",
+                    lineno + 1,
+                    path.as_ref().display()
+                )));
+            };
+            let value = v.trim().trim_matches('"').to_string();
+            entries.insert(k.trim().to_string(), value);
+        }
+        Ok(Self { entries })
+    }
+}
+
+impl SecretStore for FileSecretStore {
+    fn resolve(&self, key: &str) -> Result<SecretString> {
+        self.entries
+            .get(key)
+            .cloned()
+            .map(SecretString::new)
+            .ok_or_else(|| SaltError::secret(format!("secret `{key}` not found in file store")))
+    }
+}
+
+/// [`SecretStore`] that routes keys to a backing store by prefix.
+///
+/// Examples:
+///
+/// - `env:STRIPE_KEY` → env backend, looked up as `STRIPE_KEY`
+/// - `vault:prod/stripe` → vault backend, looked up as `prod/stripe`
+/// - `STRIPE_KEY` (no prefix) → the `default` backend
+///
+/// Mirrors the `{{ secrets.* }}` reference style documented in Step 25
+/// of agents/xioami-mimo.reasoning.md.
+pub struct PrefixedSecretStore {
+    default: Arc<dyn SecretStore>,
+    backends: HashMap<String, Arc<dyn SecretStore>>,
+}
+
+impl PrefixedSecretStore {
+    /// Creates a new dispatcher that forwards unprefixed keys to `default`.
+    pub fn new(default: Arc<dyn SecretStore>) -> Self {
+        Self {
+            default,
+            backends: HashMap::new(),
+        }
+    }
+
+    /// Registers a backend for a given prefix (e.g. `"vault"`).
+    pub fn with_backend(mut self, prefix: impl Into<String>, backend: Arc<dyn SecretStore>) -> Self {
+        self.backends.insert(prefix.into(), backend);
+        self
+    }
+}
+
+impl SecretStore for PrefixedSecretStore {
+    fn resolve(&self, key: &str) -> Result<SecretString> {
+        if let Some((prefix, rest)) = key.split_once(':') {
+            match self.backends.get(prefix) {
+                Some(backend) => backend.resolve(rest),
+                None => Err(SaltError::secret(format!(
+                    "no secret backend registered for prefix `{prefix}:`"
+                ))),
+            }
+        } else {
+            self.default.resolve(key)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +247,62 @@ mod tests {
         let mut payload = json!({"headers": {"auth": "sk_live_12345"}, "ok": true});
         redactor.redact_json(&mut payload);
         assert_eq!(payload["headers"]["auth"], "[REDACTED]");
+    }
+
+    #[test]
+    fn prefixed_secret_store_routes_by_prefix() {
+        let mut env = MemorySecretStore::new();
+        env.insert("TOKEN", "env-value");
+        let mut vault = MemorySecretStore::new();
+        vault.insert("prod/stripe", "sk_vault_xyz");
+
+        let store = PrefixedSecretStore::new(Arc::new(env))
+            .with_backend("vault", Arc::new(vault));
+
+        assert_eq!(store.resolve("TOKEN").unwrap().expose(), "env-value");
+        assert_eq!(
+            store.resolve("vault:prod/stripe").unwrap().expose(),
+            "sk_vault_xyz"
+        );
+        let missing = store.resolve("unknown:thing").unwrap_err();
+        assert!(format!("{missing}").contains("unknown"));
+    }
+
+    fn unique_tmp_path(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "salt-core-secrets-{}-{}-{}.env",
+            label,
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn file_secret_store_parses_dotenv_syntax() {
+        let path = unique_tmp_path("dotenv");
+        std::fs::write(
+            &path,
+            "# comment\nTOKEN=plain-value\nQUOTED=\"with space\"\n\n",
+        )
+        .unwrap();
+
+        let store = FileSecretStore::load(&path).expect("load");
+        assert_eq!(store.resolve("TOKEN").unwrap().expose(), "plain-value");
+        assert_eq!(store.resolve("QUOTED").unwrap().expose(), "with space");
+        assert!(store.resolve("MISSING").is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_secret_store_rejects_malformed_line() {
+        let path = unique_tmp_path("malformed");
+        std::fs::write(&path, "GOOD=1\nnot-a-kv-line\n").unwrap();
+        let err = FileSecretStore::load(&path).unwrap_err();
+        assert!(format!("{err}").contains("malformed"));
+        let _ = std::fs::remove_file(path);
     }
 }

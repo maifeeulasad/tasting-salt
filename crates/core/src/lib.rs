@@ -12,5 +12,6 @@ pub use http::{HttpExecutor, MockHttpExecutor, ReplayHttpExecutor, ReqwestExecut
 pub use policy::{AllowAllPolicy, PolicyEnforcer, SsrfPolicyEnforcer};
 pub use request::{prepare_request, DEFAULT_TIMEOUT_MS};
 pub use secrets::{
-    EnvSecretStore, MemorySecretStore, RedactingSecretStore, SecretRedactor, SecretStore,
+    EnvSecretStore, FileSecretStore, MemorySecretStore, PrefixedSecretStore, RedactingSecretStore,
+    SecretRedactor, SecretStore,
 };
