@@ -22,7 +22,9 @@ import {
   PlayCircleOutlined,
   ApartmentOutlined,
   ThunderboltOutlined,
+  NodeIndexOutlined,
 } from '@ant-design/icons';
+import WorkflowCanvas from './WorkflowCanvas';
 import {
   fetchRunResult,
   isDesktopRuntime,
@@ -97,6 +99,7 @@ export default function SaltStudio(): React.ReactElement {
   const [runResult, setRunResult] = useState<RunResult | null>(null);
   const [events, setEvents] = useState<RunEventRecord[]>([]);
   const [mermaidText, setMermaidText] = useState<string>('');
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
 
   const desktop = isDesktopRuntime();
 
@@ -290,6 +293,21 @@ export default function SaltStudio(): React.ReactElement {
                           />
                         ) : (
                           <Text type="secondary">Live SSE events will stream here during a server run.</Text>
+                        ),
+                      },
+                      {
+                        key: 'canvas',
+                        label: (
+                          <span>
+                            <NodeIndexOutlined /> Canvas
+                          </span>
+                        ),
+                        children: (
+                          <WorkflowCanvas
+                            yaml={yaml}
+                            selectedStepId={selectedStepId}
+                            onSelectStep={setSelectedStepId}
+                          />
                         ),
                       },
                       {
