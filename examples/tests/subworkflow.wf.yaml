@@ -1,0 +1,41 @@
+api_version: salt/v1
+kind: Workflow
+id: subworkflow_smoke
+name: SubWorkflow smoke test
+version: 1
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: run_child
+    type: sub_workflow
+    inputs:
+      upstream_url: "env.base_url + \"/uuid\""
+    workflow:
+      api_version: salt/v1
+      kind: Workflow
+      id: child_wf
+      name: Nested child
+      version: 1
+      inputs:
+        - name: upstream_url
+          required: true
+      steps:
+        - id: fetch
+          type: request
+          request:
+            id: req_fetch
+            method: GET
+            url: "{{ inputs.upstream_url }}"
+            assertions:
+              - status: 200
+      edges: []
+
+  - id: final_assert
+    type: assert
+    assertions:
+      - expr: "true"
+
+edges:
+  - from: run_child
+    to: final_assert

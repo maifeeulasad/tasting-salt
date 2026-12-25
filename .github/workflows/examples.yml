@@ -1,0 +1,58 @@
+name: examples
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/examples.yml"
+  pull_request:
+    paths:
+      - "examples/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/examples.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: examples-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: examples
+          cache-on-failure: true
+
+      - name: Build salt CLI
+        run: cargo build --release -p salt-cli
+
+      - name: Validate every example YAML
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          failed=()
+          for f in examples/**/*.yaml examples/**/*.yml; do
+            echo "::group::validate ${f}"
+            if ! ./target/release/salt validate "$f"; then
+              failed+=("$f")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::Validation failed for: ${failed[*]}"
+            exit 1
+          fi
+          echo "All examples validated."

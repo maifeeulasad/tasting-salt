@@ -1,0 +1,33 @@
+api_version: salt/v1
+kind: Workflow
+id: delay_waitfor_smoke
+name: Delay + WaitFor smoke test
+version: 1
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: warm_up
+    type: delay
+    duration_ms: 50
+
+  - id: poll_status
+    type: wait_for
+    interval_ms: 100
+    timeout_ms: 2000
+    until: "response.status == 200"
+    request:
+      id: req_status
+      method: GET
+      url: "{{ env.base_url }}/status/200"
+
+  - id: confirm
+    type: assert
+    assertions:
+      - expr: "true"
+
+edges:
+  - from: warm_up
+    to: poll_status
+  - from: poll_status
+    to: confirm

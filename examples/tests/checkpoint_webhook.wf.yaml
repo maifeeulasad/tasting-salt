@@ -1,0 +1,42 @@
+api_version: salt/v1
+kind: Workflow
+id: checkpoint_webhook_smoke
+name: Checkpoint + Webhook smoke test
+version: 1
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: trigger
+    type: request
+    request:
+      id: req_trigger
+      method: POST
+      url: "{{ env.base_url }}/post"
+      body:
+        type: json
+        value:
+          kick_off: true
+      assertions:
+        - status: 200
+
+  - id: persist
+    type: checkpoint
+    label: after_trigger
+
+  - id: wait_for_hook
+    type: webhook
+    timeout_ms: 1000
+
+  - id: done
+    type: assert
+    assertions:
+      - expr: "true"
+
+edges:
+  - from: trigger
+    to: persist
+  - from: persist
+    to: wait_for_hook
+  - from: wait_for_hook
+    to: done

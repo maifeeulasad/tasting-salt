@@ -1,0 +1,52 @@
+api_version: salt/v1
+kind: Workflow
+id: branch_parallel_smoke
+name: Branch + Parallel smoke test
+version: 1
+inputs:
+  - name: should_welcome
+    required: false
+    default: true
+environments:
+  default:
+    base_url: https://httpbin.org
+steps:
+  - id: decide
+    type: branch
+    if: "inputs.should_welcome"
+    then_step: welcome_fanout
+    else_step: fallback
+
+  - id: welcome_fanout
+    type: parallel
+    join: all
+    steps:
+      - id: get_uuid
+        type: request
+        request:
+          id: req_uuid
+          method: GET
+          url: "{{ env.base_url }}/uuid"
+          assertions:
+            - status: 200
+      - id: get_ip
+        type: request
+        request:
+          id: req_ip
+          method: GET
+          url: "{{ env.base_url }}/ip"
+          assertions:
+            - status: 200
+
+  - id: fallback
+    type: assert
+    assertions:
+      - expr: "true"
+
+edges:
+  - from: decide
+    to: welcome_fanout
+    guard: "inputs.should_welcome"
+  - from: decide
+    to: fallback
+    guard: "!inputs.should_welcome"
