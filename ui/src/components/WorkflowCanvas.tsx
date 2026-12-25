@@ -1,5 +1,6 @@
 import React, { useMemo, useState, useRef, useCallback, useEffect } from 'react';
-import { Alert, Button, Col, Input, Row, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Col, Divider, Input, List, Row, Select, Space, Tag, Typography } from 'antd';
+import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 const { Text } = Typography;
@@ -259,6 +260,51 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId, onY
     }
   };
 
+  const uniqueStepId = (base: string): string => {
+    if (!workingGraph) return base;
+    const existing = new Set(workingGraph.steps.map((s) => s.id));
+    if (!existing.has(base)) return base;
+    let i = 2;
+    while (existing.has(`${base}_${i}`)) i += 1;
+    return `${base}_${i}`;
+  };
+
+  const addStep = (type: string) => {
+    setWorkingGraph((prev) => {
+      if (!prev) return prev;
+      const id = uniqueStepId(type);
+      const newStep: WorkflowStepLite = { id, type, raw: { id, type } };
+      return { ...prev, steps: [...prev.steps, newStep] };
+    });
+  };
+
+  const deleteStep = (stepId: string) => {
+    setWorkingGraph((prev) => {
+      if (!prev) return prev;
+      const steps = prev.steps.filter((s) => s.id !== stepId);
+      const edges = prev.edges.filter((e) => e.from !== stepId && e.to !== stepId);
+      return { ...prev, steps, edges };
+    });
+    if (selectedStepId === stepId) onSelectStep?.(null);
+  };
+
+  const addEdge = (from: string, to: string) => {
+    if (!from || !to || from === to) return;
+    setWorkingGraph((prev) => {
+      if (!prev) return prev;
+      if (prev.edges.some((e) => e.from === from && e.to === to)) return prev;
+      return { ...prev, edges: [...prev.edges, { from, to }] };
+    });
+  };
+
+  const deleteEdge = (idx: number) => {
+    setWorkingGraph((prev) => {
+      if (!prev) return prev;
+      const edges = prev.edges.filter((_, i) => i !== idx);
+      return { ...prev, edges };
+    });
+  };
+
   const updateSelectedStep = (patch: Partial<Pick<WorkflowStepLite, 'id' | 'type'>>) => {
     setWorkingGraph((prev) => {
       if (!prev || !selectedStepId) return prev;
@@ -297,12 +343,24 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId, onY
   const maxY = Math.max(...Array.from(positions.values()).map((p) => p.y + NODE_H), 300);
 
   const selected = workingGraph.steps.find((s) => s.id === selectedStepId) ?? null;
-  const dirty = parsed ? JSON.stringify(parsed.steps.map((s) => [s.id, s.type])) !== JSON.stringify(workingGraph.steps.map((s) => [s.id, s.type])) : false;
+  const dirty = parsed
+    ? JSON.stringify(parsed.steps.map((s) => [s.id, s.type])) !==
+        JSON.stringify(workingGraph.steps.map((s) => [s.id, s.type])) ||
+      JSON.stringify(parsed.edges) !== JSON.stringify(workingGraph.edges)
+    : false;
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size="small">
       <Space wrap>
         <Button size="small" onClick={resetLayout}>Auto-layout</Button>
+        <Select
+          size="small"
+          placeholder="+ Add step"
+          style={{ width: 150 }}
+          value={undefined}
+          onChange={(val: string) => val && addStep(val)}
+          options={STEP_TYPES.map((t) => ({ value: t, label: `+ ${t}` }))}
+        />
         {onYamlChange && (
           <Button size="small" type="primary" disabled={!dirty} onClick={applyEdits}>
             Apply to YAML
@@ -314,7 +372,7 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId, onY
       </Space>
 
       <Row gutter={12}>
-        <Col xs={24} md={selected ? 16 : 24}>
+        <Col xs={24} md={16}>
           <div style={{ border: '1px solid #303030', borderRadius: 4, overflow: 'auto', background: '#141414' }}>
             <svg
               ref={svgRef}
@@ -386,37 +444,137 @@ export default function WorkflowCanvas({ yaml, onSelectStep, selectedStepId, onY
           </div>
         </Col>
 
-        {selected && (
-          <Col xs={24} md={8}>
-            <div style={{ border: '1px solid #303030', borderRadius: 4, padding: 12, background: '#1f1f1f' }}>
-              <Space direction="vertical" style={{ width: '100%' }} size="small">
-                <Tag color="blue">Selected: {selected.id}</Tag>
-                <div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>Step ID</Text>
-                  <Input
-                    size="small"
-                    value={selected.id}
-                    onChange={(e) => updateSelectedStep({ id: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>Type</Text>
-                  <Select
-                    size="small"
-                    style={{ width: '100%' }}
-                    value={selected.type}
-                    onChange={(val) => updateSelectedStep({ type: val })}
-                    options={STEP_TYPES.map((t) => ({ value: t, label: t }))}
-                  />
-                </div>
-                <Text type="secondary" style={{ fontSize: 11 }}>
-                  Edits stay local until you click <b>Apply to YAML</b>. All step fields the editor does not show are preserved on round-trip.
-                </Text>
-              </Space>
-            </div>
-          </Col>
-        )}
+        <Col xs={24} md={8}>
+          <Space direction="vertical" style={{ width: '100%' }} size="small">
+            {selected && (
+              <div style={{ border: '1px solid #303030', borderRadius: 4, padding: 12, background: '#1f1f1f' }}>
+                <Space direction="vertical" style={{ width: '100%' }} size="small">
+                  <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                    <Tag color="blue">Selected: {selected.id}</Tag>
+                    <Button
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                      onClick={() => deleteStep(selected.id)}
+                    />
+                  </Space>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>Step ID</Text>
+                    <Input
+                      size="small"
+                      value={selected.id}
+                      onChange={(e) => updateSelectedStep({ id: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>Type</Text>
+                    <Select
+                      size="small"
+                      style={{ width: '100%' }}
+                      value={selected.type}
+                      onChange={(val) => updateSelectedStep({ type: val })}
+                      options={STEP_TYPES.map((t) => ({ value: t, label: t }))}
+                    />
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    Edits stay local until you click <b>Apply to YAML</b>. All step fields the editor does not show are preserved on round-trip.
+                  </Text>
+                </Space>
+              </div>
+            )}
+
+            <EdgePanel
+              steps={workingGraph.steps}
+              edges={workingGraph.edges}
+              onAdd={addEdge}
+              onDelete={deleteEdge}
+            />
+          </Space>
+        </Col>
       </Row>
     </Space>
+  );
+}
+
+interface EdgePanelProps {
+  steps: WorkflowStepLite[];
+  edges: WorkflowEdgeLite[];
+  onAdd: (from: string, to: string) => void;
+  onDelete: (idx: number) => void;
+}
+
+function EdgePanel({ steps, edges, onAdd, onDelete }: EdgePanelProps): React.ReactElement {
+  const [from, setFrom] = useState<string | undefined>();
+  const [to, setTo] = useState<string | undefined>();
+  const options = steps.map((s) => ({ value: s.id, label: s.id }));
+
+  const handleAdd = () => {
+    if (from && to) {
+      onAdd(from, to);
+      setFrom(undefined);
+      setTo(undefined);
+    }
+  };
+
+  return (
+    <div style={{ border: '1px solid #303030', borderRadius: 4, padding: 12, background: '#1f1f1f' }}>
+      <Text strong>Edges</Text>
+      <Divider style={{ margin: '8px 0' }} />
+      <Space direction="vertical" style={{ width: '100%' }} size="small">
+        <Space.Compact style={{ width: '100%' }}>
+          <Select
+            size="small"
+            placeholder="from"
+            style={{ width: '42%' }}
+            value={from}
+            options={options}
+            onChange={setFrom}
+          />
+          <Select
+            size="small"
+            placeholder="to"
+            style={{ width: '42%' }}
+            value={to}
+            options={options}
+            onChange={setTo}
+          />
+          <Button
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={handleAdd}
+            disabled={!from || !to || from === to}
+          />
+        </Space.Compact>
+
+        {edges.length === 0 ? (
+          <Text type="secondary" style={{ fontSize: 11 }}>No edges yet.</Text>
+        ) : (
+          <List
+            size="small"
+            dataSource={edges}
+            renderItem={(edge, idx) => (
+              <List.Item
+                style={{ padding: '4px 0' }}
+                actions={[
+                  <Button
+                    key="del"
+                    size="small"
+                    type="text"
+                    danger
+                    icon={<DeleteOutlined />}
+                    onClick={() => onDelete(idx)}
+                  />,
+                ]}
+              >
+                <Text style={{ fontSize: 12 }}>
+                  {edge.from} → {edge.to}
+                  {edge.guard ? ` [if ${edge.guard}]` : ''}
+                </Text>
+              </List.Item>
+            )}
+          />
+        )}
+      </Space>
+    </div>
   );
 }
