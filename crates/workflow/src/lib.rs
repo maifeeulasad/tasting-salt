@@ -319,9 +319,35 @@ fn validate_step_expressions(
         StepKind::Loop(l) => {
             if let Some(ref over) = l.over {
                 engine.compile_check(over)?;
+                // Best-effort iterable type check. We dry-run `over` against an
+                // empty scope; if it succeeds and yields a non-array (e.g. a
+                // number, string, or object), we reject at compile time. If the
+                // eval fails because the expression needs real inputs/env/steps
+                // data, we silently skip and let runtime catch any issue.
+                if let Ok(val) = engine.eval_value(over, &salt_expr::EvalScope::default()) {
+                    if !val.is_array() {
+                        return Err(SaltError::validation(format!(
+                            "loop step `{}`: `over` expression `{}` must evaluate to an array; got {}",
+                            step.id,
+                            over,
+                            json_type_label(&val)
+                        )));
+                    }
+                }
             }
             if let Some(ref w) = l.while_expr {
                 engine.compile_check(w)?;
+                // Same best-effort check: `while_expr` must yield a bool.
+                if let Ok(val) = engine.eval_value(w, &salt_expr::EvalScope::default()) {
+                    if !val.is_boolean() {
+                        return Err(SaltError::validation(format!(
+                            "loop step `{}`: `while` expression `{}` must evaluate to a boolean; got {}",
+                            step.id,
+                            w,
+                            json_type_label(&val)
+                        )));
+                    }
+                }
             }
             if l.over.is_none() && l.while_expr.is_none() {
                 return Err(SaltError::validation(format!(
@@ -352,6 +378,17 @@ fn validate_step_expressions(
         _ => {}
     }
     Ok(())
+}
+
+fn json_type_label(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 #[cfg(test)]
@@ -600,5 +637,109 @@ mod tests {
             };
         }
         assert!(WorkflowIr::compile(&nested, &engine).is_err());
+    }
+
+    fn loop_workflow(over: &str) -> Workflow {
+        use salt_model::LoopStep;
+        Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "loop_wf".into(),
+            name: "Loop WF".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![Step {
+                id: "lp".into(),
+                name: None,
+                on_error: OnError::Fail,
+                timeout_ms: None,
+                kind: StepKind::Loop(LoopStep {
+                    over: Some(over.into()),
+                    while_expr: None,
+                    max_iterations: 10,
+                    steps: vec![delay_step("inner")],
+                }),
+            }],
+            edges: vec![],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        }
+    }
+
+    #[test]
+    fn loop_over_scalar_literal_is_rejected() {
+        let engine = RhaiEngine::new();
+        let wf = loop_workflow("42");
+        let err = WorkflowIr::compile(&wf, &engine).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("must evaluate to an array"), "{msg}");
+        assert!(msg.contains("a number"), "{msg}");
+    }
+
+    #[test]
+    fn loop_over_string_literal_is_rejected() {
+        let engine = RhaiEngine::new();
+        let wf = loop_workflow("\"not iterable\"");
+        let err = WorkflowIr::compile(&wf, &engine).unwrap_err();
+        assert!(format!("{err}").contains("a string"));
+    }
+
+    #[test]
+    fn loop_over_array_literal_compiles() {
+        let engine = RhaiEngine::new();
+        let wf = loop_workflow("[1, 2, 3]");
+        WorkflowIr::compile(&wf, &engine).expect("array literal compiles");
+    }
+
+    #[test]
+    fn loop_over_range_literal_compiles() {
+        // Enabled by the matching dynamic_to_json change in salt-expr —
+        // `1..=3` is now treated as an array after serialization.
+        let engine = RhaiEngine::new();
+        let wf = loop_workflow("1..=3");
+        WorkflowIr::compile(&wf, &engine).expect("range literal compiles");
+    }
+
+    #[test]
+    fn loop_over_expression_needing_runtime_data_skips_check() {
+        // `inputs.item_count` fails to evaluate against an empty scope
+        // (fail_on_invalid_map_property=false gives `()`), so the eval errors
+        // out and the compile-time check silently defers to runtime.
+        let engine = RhaiEngine::new();
+        let wf = loop_workflow("range(inputs.item_count)");
+        WorkflowIr::compile(&wf, &engine).expect("runtime-dependent expr compiles");
+    }
+
+    #[test]
+    fn loop_while_expr_requires_boolean() {
+        use salt_model::LoopStep;
+        let engine = RhaiEngine::new();
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "while_wf".into(),
+            name: "While WF".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![Step {
+                id: "lp".into(),
+                name: None,
+                on_error: OnError::Fail,
+                timeout_ms: None,
+                kind: StepKind::Loop(LoopStep {
+                    over: None,
+                    while_expr: Some("42".into()),
+                    max_iterations: 10,
+                    steps: vec![delay_step("inner")],
+                }),
+            }],
+            edges: vec![],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        };
+        let err = WorkflowIr::compile(&wf, &engine).unwrap_err();
+        assert!(format!("{err}").contains("must evaluate to a boolean"));
     }
 }
