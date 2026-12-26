@@ -11,3 +11,4 @@ Cargo.lock
 /ui/.astro/
 .pnpm-store/
 .salt-server/
+.salt/

@@ -262,13 +262,43 @@ fn dynamic_to_json(val: &Dynamic) -> Result<Value> {
     // bails out. Materialise them into a JSON array so `loop.over`, `parse_csv`
     // output, and other iterable slots behave the same whether the user wrote
     // `[1, 2, 3]`, `1..=3`, `range(3)`, or `0..3`.
+    //
+    // A hard cap guards against degenerate ranges — in particular, `1..=inputs.x`
+    // with an unbound `inputs.x` produces `1..=i64::MIN` under Rhai's default
+    // coercion, which would otherwise try to allocate ~18 EB and abort the
+    // process with "capacity overflow".
+    const MAX_RANGE_LEN: usize = 1_000_000;
     if let Some(r) = val.clone().try_cast::<std::ops::Range<i64>>() {
-        return Ok(Value::Array(r.map(|i| Value::from(i)).collect()));
+        return range_to_json_array(r.start, r.end, false);
     }
     if let Some(r) = val.clone().try_cast::<std::ops::RangeInclusive<i64>>() {
-        return Ok(Value::Array(r.map(|i| Value::from(i)).collect()));
+        return range_to_json_array(*r.start(), *r.end(), true);
     }
-    from_dynamic(val).map_err(|e| SaltError::expr_eval(format!("result conversion error: {e}")))
+    return from_dynamic(val).map_err(|e| SaltError::expr_eval(format!("result conversion error: {e}")));
+
+    fn range_to_json_array(start: i64, end: i64, inclusive: bool) -> Result<Value> {
+        if end < start {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let len = (end as i128) - (start as i128) + if inclusive { 1 } else { 0 };
+        if len > MAX_RANGE_LEN as i128 {
+            return Err(SaltError::expr_eval(format!(
+                "range `{start}..{} {end}` would expand to {len} elements, exceeding the {MAX_RANGE_LEN} element cap (did you reference an unbound identifier?)",
+                if inclusive { "=" } else { "" }
+            )));
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        if inclusive {
+            for i in start..=end {
+                out.push(Value::from(i));
+            }
+        } else {
+            for i in start..end {
+                out.push(Value::from(i));
+            }
+        }
+        Ok(Value::Array(out))
+    }
 }
 
 fn parse_csv_to_dynamic(csv: &str) -> rhai::Array {
@@ -431,6 +461,20 @@ mod tests {
     }
 
     #[test]
+    fn range_with_unbound_identifier_errors_instead_of_oom() {
+        // `inputs.missing` is unset; Rhai coerces unit to i64::MIN, producing
+        // the range `1..=i64::MIN`. Before the cap, this allocated ~1e19
+        // elements and aborted with "capacity overflow".
+        let engine = RhaiEngine::new();
+        let scope = EvalScope::default();
+        let err = engine
+            .eval_value("1..=inputs.missing", &scope)
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("exceeding"), "{msg}");
+    }
+
+    #[test]
     fn range_from_input_variable() {
         let engine = RhaiEngine::new();
         let mut scope = EvalScope::default();
@@ -445,3 +489,4 @@ mod tests {
         assert_eq!(v2, json!([1, 2, 3, 4]));
     }
 }
+
