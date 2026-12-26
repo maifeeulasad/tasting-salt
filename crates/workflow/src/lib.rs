@@ -178,6 +178,45 @@ impl WorkflowIr {
             *in_degree.entry(edge.to.clone()).or_insert(0) += 1;
         }
 
+        // 3b. Synthesize incoming edges from each branch step to its then/else
+        // targets. This ensures branch-only targets are NOT treated as DAG
+        // sources by the executor's ready-queue; without this, a step that
+        // appears only as a `then_step`/`else_step` (and not in the explicit
+        // `edges:` list) would race against the branch itself at layer 0 and
+        // execute before the branch's skip verdict could prune the untaken
+        // side.
+        for step in &workflow.steps {
+            let StepKind::Branch(b) = &step.kind else {
+                continue;
+            };
+            let mut targets: Vec<&str> = vec![b.then_step.as_str()];
+            if let Some(ref else_id) = b.else_step {
+                targets.push(else_id.as_str());
+            }
+            for target in targets {
+                let already = incoming_deps
+                    .get(target)
+                    .map(|v| v.iter().any(|d| d == &step.id))
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                outgoing_edges
+                    .entry(step.id.clone())
+                    .or_default()
+                    .push(Edge {
+                        from: step.id.clone(),
+                        to: target.to_string(),
+                        guard: None,
+                    });
+                incoming_deps
+                    .entry(target.to_string())
+                    .or_default()
+                    .push(step.id.clone());
+                *in_degree.entry(target.to_string()).or_insert(0) += 1;
+            }
+        }
+
         // 4. Validate output expressions.
         for (out_name, expr) in &workflow.outputs {
             if out_name.trim().is_empty() {
@@ -709,6 +748,128 @@ mod tests {
         let engine = RhaiEngine::new();
         let wf = loop_workflow("range(inputs.item_count)");
         WorkflowIr::compile(&wf, &engine).expect("runtime-dependent expr compiles");
+    }
+
+    #[test]
+    fn branch_targets_are_synthesized_as_predecessors() {
+        use salt_model::{AssertStep, BranchStep};
+        let engine = RhaiEngine::new();
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "branch_targets".into(),
+            name: "Branch target orphan check".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "gate".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Branch(BranchStep {
+                        condition: "true".into(),
+                        then_step: "yes".into(),
+                        else_step: Some("no".into()),
+                    }),
+                },
+                Step {
+                    id: "yes".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Assert(AssertStep {
+                        assertions: vec![],
+                    }),
+                },
+                Step {
+                    id: "no".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Assert(AssertStep {
+                        assertions: vec![],
+                    }),
+                },
+            ],
+            // Note: zero explicit edges — `yes`/`no` are reachable only via the
+            // branch's then_step/else_step. Before this fix they would sit at
+            // layer 0 and race the branch itself.
+            edges: vec![],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        };
+        let ir = WorkflowIr::compile(&wf, &engine).expect("compile");
+        let yes_deps = ir
+            .incoming_deps
+            .get("yes")
+            .expect("yes has incoming_deps entry");
+        assert!(
+            yes_deps.iter().any(|d| d == "gate"),
+            "`yes` must list `gate` as a predecessor (got {yes_deps:?})"
+        );
+        let no_deps = ir
+            .incoming_deps
+            .get("no")
+            .expect("no has incoming_deps entry");
+        assert!(
+            no_deps.iter().any(|d| d == "gate"),
+            "`no` must list `gate` as a predecessor (got {no_deps:?})"
+        );
+        // Sort order must place the branch before both of its targets.
+        let pos = |id: &str| ir.ordered_steps.iter().position(|s| s.id == id).unwrap();
+        assert!(pos("gate") < pos("yes"));
+        assert!(pos("gate") < pos("no"));
+    }
+
+    #[test]
+    fn explicit_branch_edge_does_not_duplicate_predecessor() {
+        use salt_model::{AssertStep, BranchStep};
+        let engine = RhaiEngine::new();
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "dup_edge".into(),
+            name: "No duplicate predecessors".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![
+                Step {
+                    id: "gate".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Branch(BranchStep {
+                        condition: "true".into(),
+                        then_step: "yes".into(),
+                        else_step: None,
+                    }),
+                },
+                Step {
+                    id: "yes".into(),
+                    name: None,
+                    on_error: OnError::Fail,
+                    timeout_ms: None,
+                    kind: StepKind::Assert(AssertStep {
+                        assertions: vec![],
+                    }),
+                },
+            ],
+            // User already declared the branch -> yes edge explicitly.
+            edges: vec![Edge {
+                from: "gate".into(),
+                to: "yes".into(),
+                guard: None,
+            }],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        };
+        let ir = WorkflowIr::compile(&wf, &engine).expect("compile");
+        let yes_deps = ir.incoming_deps.get("yes").unwrap();
+        let gate_count = yes_deps.iter().filter(|d| *d == "gate").count();
+        assert_eq!(gate_count, 1, "predecessor must not be duplicated");
     }
 
     #[test]
