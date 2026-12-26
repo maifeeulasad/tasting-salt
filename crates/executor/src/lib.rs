@@ -517,7 +517,15 @@ impl<H: HttpExecutor + 'static> WorkflowExecutor<H> {
                 loop {
                     let (out, assertions, resp) = self.run_request_spec(&w.request, scope).await?;
                     scope.steps.insert(step.id.clone(), out.clone());
-                    if self.engine.eval_bool(&w.until, scope)? {
+                    // Bind `response.*` into scope for the until expression so
+                    // users can write `response.status == 200` without needing to
+                    // thread their own step id through. `run_request_spec_with`
+                    // clears `scope.response` after assertion eval; we restore it
+                    // just for the until check and clear it again on the way out.
+                    scope.response = out.get("response").cloned();
+                    let hit = self.engine.eval_bool(&w.until, scope)?;
+                    scope.response = None;
+                    if hit {
                         return Ok((out, assertions, resp));
                     }
                     if Instant::now() >= deadline {
@@ -1439,5 +1447,83 @@ mod tests {
             RunEvent::StepFailed { step_id, error, .. }
                 if step_id == "__budget__" && error.contains("budget")
         )));
+    }
+
+    #[tokio::test]
+    async fn wait_for_until_can_reference_bare_response_scope() {
+        use salt_model::WaitForStep;
+
+        let mock = Arc::new(MockHttpExecutor::new());
+        // First probe: still 503 — until expression returns false.
+        mock.push_response(RawResponse {
+            status: 503,
+            headers: IndexMap::new(),
+            body: "{}".into(),
+            latency_ms: 2,
+        });
+        // Second probe: 200 — until expression now matches.
+        mock.push_response(RawResponse {
+            status: 200,
+            headers: IndexMap::new(),
+            body: "{}".into(),
+            latency_ms: 2,
+        });
+
+        let wf = Workflow {
+            api_version: "salt/v1".into(),
+            kind: "Workflow".into(),
+            id: "wait_for_bare_response".into(),
+            name: "wait_for scope binding".into(),
+            version: 1,
+            inputs: vec![],
+            environments: IndexMap::new(),
+            steps: vec![Step {
+                id: "poll".into(),
+                name: None,
+                on_error: OnError::Fail,
+                timeout_ms: None,
+                kind: StepKind::WaitFor(WaitForStep {
+                    request: RequestSpec {
+                        id: "req_poll".into(),
+                        name: None,
+                        method: HttpMethod::Get,
+                        url: "https://api.example.com/ready".into(),
+                        headers: IndexMap::new(),
+                        query: IndexMap::new(),
+                        auth: Default::default(),
+                        body: Default::default(),
+                        timeout_ms: None,
+                        pre_script: None,
+                        post_script: None,
+                        assertions: vec![],
+                    },
+                    // The whole point of this test: `response.status` with no
+                    // `steps.<self>.` prefix must work inside the until expr.
+                    until: "response.status == 200".into(),
+                    interval_ms: 5,
+                    timeout_ms: 2_000,
+                }),
+            }],
+            edges: vec![],
+            outputs: IndexMap::new(),
+            budget_ms: None,
+        };
+
+        let engine = RhaiEngine::new();
+        let plan = WorkflowIr::compile(&wf, &engine)
+            .expect("compile")
+            .plan(&IndexMap::new(), None)
+            .expect("plan");
+
+        let (exec, _sink) = make_executor(mock);
+        let res = exec.execute(&plan).await.expect("execute");
+        assert_eq!(res.status, RunStatus::Succeeded, "got {:?}", res.status);
+
+        let step = res
+            .steps
+            .iter()
+            .find(|s| s.step_id == "poll")
+            .expect("poll step recorded");
+        assert!(step.passed);
     }
 }
