@@ -1,0 +1,324 @@
+api_version: salt/v1
+kind: Workflow
+id: complex_order_pipeline
+name: Complex Order Pipeline — branches, loops, parallel, delays, webhook, sub-workflow
+version: 1
+
+inputs:
+  - name: order_id
+    required: false
+    default: ORD-42
+  - name: customer_tier
+    required: false
+    default: gold
+  - name: item_count
+    required: false
+    default: 3
+  - name: dry_run
+    required: false
+    default: false
+
+environments:
+  default:
+    base_url: https://httpbin.org
+    payment_gateway: https://httpbin.org
+    notification_hub: https://httpbin.org
+
+steps:
+  # 1. Preflight — compute a derived routing flag.
+  - id: preflight
+    type: script
+    code: |
+      vars.routing = if inputs.customer_tier == "gold" { "priority" } else { "standard" };
+      vars.started_at = workflow.run_id;
+      vars.routing
+
+  # 2. Branch on dry-run — short-circuit the pipeline.
+  - id: dry_run_gate
+    type: branch
+    if: "inputs.dry_run == true"
+    then_step: dry_run_report
+    else_step: fetch_catalog_fanout
+
+  - id: dry_run_report
+    type: assert
+    assertions:
+      - expr: "true"
+
+  # 3. Parallel fan-out — fetch catalog + profile + inventory concurrently.
+  - id: fetch_catalog_fanout
+    type: parallel
+    join: all
+    steps:
+      - id: fetch_catalog
+        type: request
+        request:
+          id: req_catalog
+          method: GET
+          url: "{{ env.base_url }}/uuid"
+          assertions:
+            - status: 200
+      - id: fetch_profile
+        type: request
+        request:
+          id: req_profile
+          method: GET
+          url: "{{ env.base_url }}/get"
+          assertions:
+            - status: 200
+      - id: fetch_inventory
+        type: request
+        request:
+          id: req_inventory
+          method: GET
+          url: "{{ env.base_url }}/headers"
+          assertions:
+            - status: 200
+
+  # 4. Branch on routing priority.
+  - id: routing_branch
+    type: branch
+    if: "vars.routing == \"priority\""
+    then_step: priority_prep
+    else_step: standard_prep
+
+  - id: priority_prep
+    type: script
+    code: |
+      vars.handling_fee = 0;
+      vars.handling_fee
+    on_error:
+      policy: continue
+
+  - id: standard_prep
+    type: script
+    code: |
+      vars.handling_fee = 5;
+      vars.handling_fee
+
+  # 5. Outer loop over every item, with nested price tier parallel.
+  #    `1..=inputs.item_count` is now first-class thanks to the range
+  #    serialization in salt-expr.
+  - id: process_items
+    type: loop
+    over: "1..=inputs.item_count"
+    max_iterations: 50
+    steps:
+      - id: enrich_item
+        type: request
+        on_error:
+          policy: retry
+          max: 2
+          backoff_ms: 150
+        request:
+          id: req_enrich_item
+          method: GET
+          url: "{{ env.base_url }}/uuid"
+          assertions:
+            - status: 200
+      - id: price_tier_fanout
+        type: parallel
+        join: all
+        steps:
+          - id: price_tier_a
+            type: request
+            request:
+              id: req_tier_a
+              method: GET
+              url: "{{ env.base_url }}/get?tier=a"
+              assertions:
+                - status: 200
+          - id: price_tier_b
+            type: request
+            request:
+              id: req_tier_b
+              method: GET
+              url: "{{ env.base_url }}/get?tier=b"
+              assertions:
+                - status: 200
+
+  # 6. Checkpoint — resumable from here after items enriched.
+  - id: checkpoint_items_enriched
+    type: checkpoint
+    label: items_enriched
+
+  # 7. Charge payment, then poll for confirmation.
+  - id: charge_payment
+    type: request
+    on_error:
+      policy: retry
+      max: 3
+      backoff_ms: 200
+    request:
+      id: req_charge
+      method: POST
+      url: "{{ env.payment_gateway }}/post"
+      body:
+        type: json
+        value:
+          order_id: "{{ inputs.order_id }}"
+          routing: "{{ vars.routing }}"
+      assertions:
+        - status: 200
+        - latency_ms:
+            lt: 10000
+
+  # Bare `response.*` works now — the executor rebinds scope.response
+  # for the duration of the until eval.
+  - id: wait_for_settlement
+    type: wait_for
+    interval_ms: 150
+    timeout_ms: 3000
+    until: "response.status == 200"
+    request:
+      id: req_wait_settlement
+      method: GET
+      url: "{{ env.payment_gateway }}/status/200"
+
+  # 8. Cool-down + brief risk hold before fulfillment.
+  - id: risk_hold
+    type: delay
+    duration_ms: 50
+
+  # 9. Fulfillment fan-out — ship, notify, record analytics.
+  - id: fulfillment_fanout
+    type: parallel
+    join: all
+    steps:
+      - id: dispatch_shipment
+        type: request
+        request:
+          id: req_ship
+          method: POST
+          url: "{{ env.base_url }}/post"
+          body:
+            type: json
+            value:
+              order_id: "{{ inputs.order_id }}"
+              action: ship
+          assertions:
+            - status: 200
+      - id: notify_customer
+        type: request
+        request:
+          id: req_notify
+          method: POST
+          url: "{{ env.notification_hub }}/post"
+          body:
+            type: json
+            value:
+              order_id: "{{ inputs.order_id }}"
+              channel: email
+          assertions:
+            - status: 200
+      - id: record_analytics
+        type: script
+        code: |
+          vars.analytics_logged = true;
+          vars.analytics_logged
+
+  # 10. Wait for the carrier webhook. `on_error: continue` so CLI runs
+  #     (no WebhookBus attached) still complete end-to-end.
+  - id: await_carrier_webhook
+    type: webhook
+    timeout_ms: 500
+    on_error:
+      policy: continue
+
+  # 11. Brief settle window then kick off a nested review workflow.
+  - id: settle_before_review
+    type: delay
+    duration_ms: 25
+
+  - id: review_subworkflow
+    type: sub_workflow
+    inputs:
+      order_ref: "inputs.order_id"
+      channel: "\"email\""
+    workflow:
+      api_version: salt/v1
+      kind: Workflow
+      id: review_request_child
+      name: Nested review-request child
+      version: 1
+      inputs:
+        - name: order_ref
+          required: true
+        - name: channel
+          required: true
+      steps:
+        - id: send_review_email
+          type: request
+          request:
+            id: req_review_email
+            method: POST
+            url: "https://httpbin.org/post"
+            body:
+              type: json
+              value:
+                order: "{{ inputs.order_ref }}"
+                via: "{{ inputs.channel }}"
+            assertions:
+              - status: 200
+        - id: confirm_review_sent
+          type: assert
+          assertions:
+            - expr: "true"
+      edges:
+        - from: send_review_email
+          to: confirm_review_sent
+
+  # 12. Final confirmation branch.
+  #     `final_assert_ok` / `final_assert_rollback` intentionally have NO
+  #     explicit edges — the branch synthesis in salt-workflow now treats
+  #     them as proper predecessors of `confirmation_branch`, so they wait
+  #     for the branch verdict instead of firing as DAG sources.
+  - id: confirmation_branch
+    type: branch
+    if: "vars.analytics_logged == true"
+    then_step: final_assert_ok
+    else_step: final_assert_rollback
+
+  - id: final_assert_ok
+    type: assert
+    assertions:
+      - expr: "vars.analytics_logged == true"
+
+  - id: final_assert_rollback
+    type: assert
+    assertions:
+      - expr: "true"
+
+# Linear backbone — everything branch-related is now implicit via the
+# branch step's then_step/else_step.
+edges:
+  - from: preflight
+    to: dry_run_gate
+  - from: fetch_catalog_fanout
+    to: routing_branch
+  - from: priority_prep
+    to: process_items
+  - from: standard_prep
+    to: process_items
+  - from: process_items
+    to: checkpoint_items_enriched
+  - from: checkpoint_items_enriched
+    to: charge_payment
+  - from: charge_payment
+    to: wait_for_settlement
+  - from: wait_for_settlement
+    to: risk_hold
+  - from: risk_hold
+    to: fulfillment_fanout
+  - from: fulfillment_fanout
+    to: await_carrier_webhook
+  - from: await_carrier_webhook
+    to: settle_before_review
+  - from: settle_before_review
+    to: review_subworkflow
+  - from: review_subworkflow
+    to: confirmation_branch
+
+outputs:
+  routing_choice: vars.routing
+  handling_fee: vars.handling_fee
