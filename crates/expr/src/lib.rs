@@ -122,6 +122,29 @@ impl RhaiEngine {
         });
         engine.register_fn("parse_csv", parse_csv_to_dynamic);
 
+        // Loop iterable helpers — users reach for `range(n)` or `1..=n` all the time,
+        // and serde_json cannot serialize Rhai's `Range` / `RangeInclusive` types
+        // directly. These helpers return plain `Array`s so they round-trip cleanly
+        // into `loop.over`.
+        engine.register_fn("range", |n: i64| -> rhai::Array {
+            if n <= 0 {
+                return rhai::Array::new();
+            }
+            (0..n).map(|i| Dynamic::from(i)).collect()
+        });
+        engine.register_fn("range", |start: i64, end: i64| -> rhai::Array {
+            if end <= start {
+                return rhai::Array::new();
+            }
+            (start..end).map(|i| Dynamic::from(i)).collect()
+        });
+        engine.register_fn("range_inclusive", |start: i64, end: i64| -> rhai::Array {
+            if end < start {
+                return rhai::Array::new();
+            }
+            (start..=end).map(|i| Dynamic::from(i)).collect()
+        });
+
         Self {
             engine,
             cache: RwLock::new(HashMap::new()),
@@ -234,6 +257,16 @@ fn json_to_dynamic(val: &Value) -> Result<Dynamic> {
 fn dynamic_to_json(val: &Dynamic) -> Result<Value> {
     if val.is_unit() {
         return Ok(Value::Null);
+    }
+    // Rhai `Range` / `RangeInclusive` have no `Serialize` impl, so `from_dynamic`
+    // bails out. Materialise them into a JSON array so `loop.over`, `parse_csv`
+    // output, and other iterable slots behave the same whether the user wrote
+    // `[1, 2, 3]`, `1..=3`, `range(3)`, or `0..3`.
+    if let Some(r) = val.clone().try_cast::<std::ops::Range<i64>>() {
+        return Ok(Value::Array(r.map(|i| Value::from(i)).collect()));
+    }
+    if let Some(r) = val.clone().try_cast::<std::ops::RangeInclusive<i64>>() {
+        return Ok(Value::Array(r.map(|i| Value::from(i)).collect()));
     }
     from_dynamic(val).map_err(|e| SaltError::expr_eval(format!("result conversion error: {e}")))
 }
@@ -364,5 +397,51 @@ mod tests {
             .expect("parse_csv");
         assert_eq!(rows[0]["email"], json!("alice@ex.com"));
         assert_eq!(rows[1]["role"], json!("user"));
+    }
+
+    #[test]
+    fn range_helper_returns_json_array() {
+        let engine = RhaiEngine::new();
+        let scope = EvalScope::default();
+
+        let v0 = engine.eval_value("range(0)", &scope).unwrap();
+        assert_eq!(v0, json!([]));
+
+        let v3 = engine.eval_value("range(3)", &scope).unwrap();
+        assert_eq!(v3, json!([0, 1, 2]));
+
+        let v_pair = engine.eval_value("range(2, 5)", &scope).unwrap();
+        assert_eq!(v_pair, json!([2, 3, 4]));
+
+        let v_incl = engine.eval_value("range_inclusive(1, 3)", &scope).unwrap();
+        assert_eq!(v_incl, json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn range_literals_round_trip_as_arrays() {
+        let engine = RhaiEngine::new();
+        let scope = EvalScope::default();
+
+        // Bare `1..=3` previously failed with a `RangeInclusive<i64>` serde error.
+        let incl = engine.eval_value("1..=3", &scope).unwrap();
+        assert_eq!(incl, json!([1, 2, 3]));
+
+        let half = engine.eval_value("0..3", &scope).unwrap();
+        assert_eq!(half, json!([0, 1, 2]));
+    }
+
+    #[test]
+    fn range_from_input_variable() {
+        let engine = RhaiEngine::new();
+        let mut scope = EvalScope::default();
+        scope.inputs.insert("item_count".into(), json!(4));
+
+        let v = engine.eval_value("range(inputs.item_count)", &scope).unwrap();
+        assert_eq!(v, json!([0, 1, 2, 3]));
+
+        let v2 = engine
+            .eval_value("1..=inputs.item_count", &scope)
+            .unwrap();
+        assert_eq!(v2, json!([1, 2, 3, 4]));
     }
 }
