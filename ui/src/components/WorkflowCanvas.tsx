@@ -96,6 +96,112 @@ export function serializeWorkflow(graph: WorkflowGraph): string {
   return stringifyYaml(out);
 }
 
+/** Mermaid flowchart shape per step type. Mirrors Rust `salt_workflow::to_mermaid`. */
+function mermaidShape(type: string): [string, string] {
+  switch (type.toLowerCase()) {
+    case 'request': return ['[', ']'];
+    case 'script': return ['[/', '/]'];
+    case 'branch': return ['{', '}'];
+    case 'loop': return ['[[', ']]'];
+    case 'parallel': return ['[(', ')]'];
+    case 'delay': return ['((', '))'];
+    case 'wait_for':
+    case 'waitfor': return ['[\\', '\\]'];
+    case 'assert': return ['{{', '}}'];
+    case 'checkpoint': return ['>', ']'];
+    case 'sub_workflow':
+    case 'subworkflow': return ['[[', ']]'];
+    case 'webhook': return ['[/', '\\]'];
+    default: return ['[', ']'];
+  }
+}
+
+function mermaidClass(type: string): string {
+  const t = type.toLowerCase();
+  if (t === 'request' || t === 'wait_for' || t === 'waitfor' || t === 'webhook') return 'request';
+  if (t === 'script' || t === 'assert') return 'script';
+  if (t === 'branch' || t === 'loop' || t === 'parallel') return 'control';
+  return 'io';
+}
+
+function escapeMermaidLabel(s: string): string {
+  return s.replace(/"/g, '&quot;').replace(/\n/g, ' ');
+}
+
+function mermaidNodeId(raw: string): string {
+  let out = 's';
+  for (const c of raw) {
+    out += /[A-Za-z0-9_]/.test(c) ? c : '_';
+  }
+  return out;
+}
+
+/**
+ * Converts a parsed workflow graph into a Mermaid `flowchart TD` document.
+ * Mirrors Rust `salt_workflow::to_mermaid`. Unlike the earlier draft, this
+ * version folds branch then_step/else_step into `hasIncoming` so branch-only
+ * targets stay out of the `__start__` arrows — matching the `salt-workflow`
+ * crate's new IR behavior (branches synthesized as predecessors).
+ */
+export function workflowToMermaid(graph: WorkflowGraph): string {
+  const lines: string[] = ['flowchart TD'];
+  if (graph.name) lines.push(`    %% workflow: ${graph.name}`);
+  lines.push('    __start__([start])');
+  lines.push('    __end__([end])');
+
+  for (const step of graph.steps) {
+    const [open, close] = mermaidShape(step.type);
+    const label = `${step.id}\\n${step.type}`;
+    lines.push(`    ${mermaidNodeId(step.id)}${open}"${escapeMermaidLabel(label)}"${close}`);
+  }
+
+  for (const edge of graph.edges) {
+    const arrow = edge.guard && edge.guard.trim()
+      ? `-- "${escapeMermaidLabel(edge.guard)}" -->`
+      : '-->';
+    lines.push(`    ${mermaidNodeId(edge.from)} ${arrow} ${mermaidNodeId(edge.to)}`);
+  }
+
+  // Synthesize branch then/else edges + fold into has_incoming so branch-only
+  // targets (no explicit `edges:` entry) do not get `__start__` arrows.
+  const hasIncoming = new Set(graph.edges.map((e) => e.to));
+  const hasOutgoing = new Set(graph.edges.map((e) => e.from));
+  for (const step of graph.steps) {
+    if (step.type.toLowerCase() !== 'branch') continue;
+    const rawThen = (step.raw as Record<string, unknown>).then_step;
+    const rawElse = (step.raw as Record<string, unknown>).else_step;
+    hasOutgoing.add(step.id);
+    if (typeof rawThen === 'string') {
+      if (!graph.edges.some((e) => e.from === step.id && e.to === rawThen)) {
+        lines.push(`    ${mermaidNodeId(step.id)} -- "then" --> ${mermaidNodeId(rawThen)}`);
+      }
+      hasIncoming.add(rawThen);
+    }
+    if (typeof rawElse === 'string') {
+      if (!graph.edges.some((e) => e.from === step.id && e.to === rawElse)) {
+        lines.push(`    ${mermaidNodeId(step.id)} -- "else" --> ${mermaidNodeId(rawElse)}`);
+      }
+      hasIncoming.add(rawElse);
+    }
+  }
+
+  for (const s of graph.steps) {
+    if (!hasIncoming.has(s.id)) lines.push(`    __start__ --> ${mermaidNodeId(s.id)}`);
+    if (!hasOutgoing.has(s.id)) lines.push(`    ${mermaidNodeId(s.id)} --> __end__`);
+  }
+
+  lines.push('');
+  lines.push('    classDef request fill:#bfdbfe,stroke:#1e40af,color:#000');
+  lines.push('    classDef script fill:#fde68a,stroke:#a16207,color:#000');
+  lines.push('    classDef control fill:#fecaca,stroke:#991b1b,color:#000');
+  lines.push('    classDef io fill:#bbf7d0,stroke:#166534,color:#000');
+  for (const step of graph.steps) {
+    lines.push(`    class ${mermaidNodeId(step.id)} ${mermaidClass(step.type)}`);
+  }
+
+  return lines.join('\n');
+}
+
 interface Position {
   x: number;
   y: number;

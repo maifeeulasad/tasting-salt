@@ -58,14 +58,6 @@ export async function validateYaml(yaml: string): Promise<string[]> {
   return [];
 }
 
-export async function renderMermaid(yaml: string): Promise<string> {
-  const tauri = getTauri();
-  if (tauri) {
-    return tauri.invoke<string>('workflow_mermaid', { yaml });
-  }
-  return 'flowchart TD\n  start([Run via Tauri or salt-server /workflows/{id}/mermaid])';
-}
-
 export async function triggerRun(
   serverUrl: string,
   workspace: string,

@@ -20,15 +20,14 @@ import {
 import {
   CheckCircleOutlined,
   PlayCircleOutlined,
-  ApartmentOutlined,
   ThunderboltOutlined,
   NodeIndexOutlined,
 } from '@ant-design/icons';
 import WorkflowCanvas from './WorkflowCanvas';
+import MermaidView from './MermaidView';
 import {
   fetchRunResult,
   isDesktopRuntime,
-  renderMermaid,
   subscribeRunEvents,
   triggerRun,
   validateYaml,
@@ -98,7 +97,6 @@ export default function SaltStudio(): React.ReactElement {
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [runResult, setRunResult] = useState<RunResult | null>(null);
   const [events, setEvents] = useState<RunEventRecord[]>([]);
-  const [mermaidText, setMermaidText] = useState<string>('');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
 
   const desktop = isDesktopRuntime();
@@ -143,15 +141,6 @@ export default function SaltStudio(): React.ReactElement {
     }
   };
 
-  const handleMermaid = async () => {
-    try {
-      const diagram = await renderMermaid(yaml);
-      setMermaidText(diagram);
-    } catch (err) {
-      setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
   const columns = [
     { title: 'Step ID', dataIndex: 'step_id', key: 'step_id' },
     {
@@ -190,9 +179,6 @@ export default function SaltStudio(): React.ReactElement {
           <Space>
             <Button icon={<CheckCircleOutlined />} onClick={handleValidate} loading={loading}>
               Validate
-            </Button>
-            <Button icon={<ApartmentOutlined />} onClick={handleMermaid}>
-              Mermaid
             </Button>
             <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRun} loading={loading}>
               Run
@@ -314,11 +300,7 @@ export default function SaltStudio(): React.ReactElement {
                       {
                         key: 'mermaid',
                         label: 'Mermaid Flowchart',
-                        children: (
-                          <pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
-                            {mermaidText || 'Click Mermaid to render the workflow graph.'}
-                          </pre>
-                        ),
+                        children: <MermaidView yaml={yaml} />,
                       },
                     ]}
                   />
