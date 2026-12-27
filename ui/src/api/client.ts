@@ -143,3 +143,52 @@ export function subscribeRunEvents(
   };
   return () => source.close();
 }
+
+export async function importOpenapiSpec(
+  serverUrl: string,
+  workspace: string,
+  spec: string,
+  apiKey?: string,
+): Promise<string> {
+  const tauri = getTauri();
+  if (tauri) {
+    return tauri.invoke<string>('import_openapi', { spec });
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const res = await fetch(
+    `${serverUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspace}/collections/import/openapi`,
+    { method: 'POST', headers, body: JSON.stringify({ spec }) },
+  );
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+  const col = await res.json();
+  return JSON.stringify(col, null, 2);
+}
+
+export async function exportOpenapiSpec(
+  serverUrl: string,
+  workspace: string,
+  yamlOrName: string,
+  json = false,
+  apiKey?: string,
+): Promise<string> {
+  const tauri = getTauri();
+  if (tauri) {
+    return tauri.invoke<string>('export_openapi', { yaml: yamlOrName, json });
+  }
+  const headers: Record<string, string> = {};
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const res = await fetch(
+    `${serverUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspace}/collections/${encodeURIComponent(yamlOrName)}/export/openapi`,
+    { headers },
+  );
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+  const val = await res.json();
+  return JSON.stringify(val, null, 2);
+}

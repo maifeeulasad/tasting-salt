@@ -18,6 +18,7 @@ import {
   theme,
 } from 'antd';
 import {
+  ApiOutlined,
   CheckCircleOutlined,
   PlayCircleOutlined,
   ThunderboltOutlined,
@@ -25,6 +26,7 @@ import {
 } from '@ant-design/icons';
 import WorkflowCanvas from './WorkflowCanvas';
 import MermaidView from './MermaidView';
+import OpenApiModal from './OpenApiModal';
 import {
   fetchRunResult,
   isDesktopRuntime,
@@ -97,6 +99,7 @@ export default function SaltStudio(): React.ReactElement {
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [runResult, setRunResult] = useState<RunResult | null>(null);
   const [events, setEvents] = useState<RunEventRecord[]>([]);
+  const [openApiVisible, setOpenApiVisible] = useState(false);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
 
   const desktop = isDesktopRuntime();
@@ -177,6 +180,9 @@ export default function SaltStudio(): React.ReactElement {
             <Tag color={desktop ? 'purple' : 'blue'}>{desktop ? 'Tauri Desktop' : 'Web / Server'}</Tag>
           </Space>
           <Space>
+            <Button icon={<ApiOutlined />} onClick={() => setOpenApiVisible(true)}>
+              OpenAPI
+            </Button>
             <Button icon={<CheckCircleOutlined />} onClick={handleValidate} loading={loading}>
               Validate
             </Button>
@@ -309,6 +315,18 @@ export default function SaltStudio(): React.ReactElement {
             </Row>
           </Space>
         </Content>
+        <OpenApiModal
+          open={openApiVisible}
+          onClose={() => setOpenApiVisible(false)}
+          serverUrl={serverUrl}
+          workspace={workspace}
+          apiKey={apiKey || undefined}
+          currentYaml={yaml}
+          onImportedYaml={(imported) => {
+            setYaml(imported);
+            setStatusMsg({ type: 'success', text: 'Imported OpenAPI specification into editor.' });
+          }}
+        />
       </Layout>
     </ConfigProvider>
   );
