@@ -419,6 +419,64 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Aggregated latency and pass/fail summary for a [`RunResult`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatencyStats {
+    pub total_steps: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub min_ms: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub p99_ms: u64,
+    pub max_ms: u64,
+    pub error_rate: f64,
+}
+
+/// Computes latency percentiles (`p50`, `p95`, `p99`) and error rate across all steps in `result`.
+pub fn compute_latency_stats(result: &RunResult) -> LatencyStats {
+    let total_steps = result.steps.len();
+    if total_steps == 0 {
+        return LatencyStats {
+            total_steps: 0,
+            passed: 0,
+            failed: 0,
+            min_ms: 0,
+            p50_ms: 0,
+            p95_ms: 0,
+            p99_ms: 0,
+            max_ms: 0,
+            error_rate: 0.0,
+        };
+    }
+
+    let passed = result.steps.iter().filter(|s| s.passed).count();
+    let failed = total_steps - passed;
+    let mut latencies: Vec<u64> = result
+        .steps
+        .iter()
+        .map(|s| s.response.as_ref().map_or(s.duration_ms, |r| r.latency_ms))
+        .collect();
+    latencies.sort_unstable();
+
+    let pct = |p: usize| -> u64 {
+        let idx = ((latencies.len() - 1) * p) / 100;
+        latencies[idx]
+    };
+
+    LatencyStats {
+        total_steps,
+        passed,
+        failed,
+        min_ms: latencies[0],
+        p50_ms: pct(50),
+        p95_ms: pct(95),
+        p99_ms: pct(99),
+        max_ms: latencies[latencies.len() - 1],
+        error_rate: failed as f64 / total_steps as f64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +585,13 @@ requests:
         assert!(res.is_success());
         let ids: Vec<&str> = res.steps.iter().map(|s| s.step_id.as_str()).collect();
         assert_eq!(ids, vec!["r1", "r2", "r3"]);
+
+        let stats = compute_latency_stats(&res);
+        assert_eq!(stats.total_steps, 3);
+        assert_eq!(stats.passed, 3);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.min_ms, 2);
+        assert_eq!(stats.p95_ms, 2);
+        assert_eq!(stats.error_rate, 0.0);
     }
 }

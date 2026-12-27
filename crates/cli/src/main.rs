@@ -10,7 +10,7 @@ use salt_error::{ExitCode, Result, SaltError};
 use salt_executor::{EventSink, RedactingEventSink, StdoutEventSink, VecEventSink};
 use salt_expr::RhaiEngine;
 use salt_model::RunResult;
-use salt_runner::{to_junit_xml, Runner};
+use salt_runner::{compute_latency_stats, to_junit_xml, Runner};
 use salt_storage::FsStorage;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -45,6 +45,9 @@ enum Commands {
         /// Write a JUnit XML report to the given path.
         #[arg(long)]
         junit: Option<PathBuf>,
+        /// Print latency percentile summary (p50/p95/p99, error rate).
+        #[arg(long)]
+        summary: bool,
         /// Print verbose step progress.
         #[arg(long, short = 'v')]
         verbose: bool,
@@ -70,6 +73,9 @@ enum Commands {
         /// Write a JUnit XML report to the given path.
         #[arg(long)]
         junit: Option<PathBuf>,
+        /// Print latency percentile summary (p50/p95/p99, error rate).
+        #[arg(long)]
+        summary: bool,
         /// Print verbose step progress.
         #[arg(long, short = 'v')]
         verbose: bool,
@@ -141,6 +147,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             strict_ssrf,
             json,
             junit,
+            summary,
             verbose,
             state_dir,
         } => {
@@ -179,6 +186,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
             let result = runner.run_yaml(&yaml, env.as_deref(), &parsed_inputs).await?;
             emit_reports(&result, json, junit.as_deref())?;
+            if summary {
+                let s = compute_latency_stats(&result);
+                eprintln!(
+                    "Summary: {}/{} passed (error_rate={:.1}%) | latency min={}ms p50={}ms p95={}ms p99={}ms max={}ms",
+                    s.passed,
+                    s.total_steps,
+                    s.error_rate * 100.0,
+                    s.min_ms,
+                    s.p50_ms,
+                    s.p95_ms,
+                    s.p99_ms,
+                    s.max_ms
+                );
+            }
             Ok(if result.is_success() {
                 ExitCode::Success
             } else {
@@ -192,6 +213,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             inputs,
             json,
             junit,
+            summary,
             verbose,
             state_dir,
         } => {
@@ -230,6 +252,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
             let result = runner.run_yaml(&yaml, env.as_deref(), &parsed_inputs).await?;
             emit_reports(&result, json, junit.as_deref())?;
+            if summary {
+                let s = compute_latency_stats(&result);
+                eprintln!(
+                    "Summary: {}/{} passed (error_rate={:.1}%) | latency min={}ms p50={}ms p95={}ms p99={}ms max={}ms",
+                    s.passed,
+                    s.total_steps,
+                    s.error_rate * 100.0,
+                    s.min_ms,
+                    s.p50_ms,
+                    s.p95_ms,
+                    s.p99_ms,
+                    s.max_ms
+                );
+            }
             Ok(if result.is_success() {
                 ExitCode::Success
             } else {
