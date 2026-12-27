@@ -9,8 +9,8 @@ use salt_core::{
 use salt_error::{ExitCode, Result, SaltError};
 use salt_executor::{EventSink, RedactingEventSink, StdoutEventSink, VecEventSink};
 use salt_expr::RhaiEngine;
-use salt_model::RunResult;
-use salt_runner::{compute_latency_stats, to_junit_xml, Runner};
+use salt_model::{export_openapi, export_openapi_yaml, import_openapi, RunResult};
+use salt_runner::{compute_latency_stats, parse_artifact_yaml, to_junit_xml, Artifact, Runner};
 use salt_storage::FsStorage;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -98,6 +98,25 @@ enum Commands {
         /// Wrap the output in a ```mermaid Markdown fence.
         #[arg(long)]
         fenced: bool,
+    },
+    /// Import an OpenAPI 3.0 / 3.1 (YAML or JSON) specification into a Collection YAML.
+    ImportOpenapi {
+        /// Path to the OpenAPI spec file.
+        file: PathBuf,
+        /// Write the resulting `.api.yaml` to this path instead of stdout.
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+    },
+    /// Export a Collection (.api.yaml) as an OpenAPI 3.0.3 specification.
+    ExportOpenapi {
+        /// Path to the Collection `.api.yaml` file.
+        file: PathBuf,
+        /// Write the OpenAPI spec to this path instead of stdout.
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Emit JSON instead of YAML.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -292,6 +311,51 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::Success)
         }
+        Commands::ImportOpenapi { file, out } => {
+            let raw = std::fs::read_to_string(&file).map_err(|e| {
+                SaltError::config(format!("failed reading `{}`: {e}", file.display()))
+            })?;
+            let col = import_openapi(&raw)?;
+            let rendered = serde_yaml::to_string(&col)
+                .map_err(|e| SaltError::internal(format!("yaml encode failed: {e}")))?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &rendered).map_err(|e| {
+                        SaltError::storage(format!("failed writing `{}`: {e}", path.display()))
+                    })?;
+                }
+                None => print!("{rendered}"),
+            }
+            Ok(ExitCode::Success)
+        }
+        Commands::ExportOpenapi { file, out, json } => {
+            let raw = std::fs::read_to_string(&file).map_err(|e| {
+                SaltError::config(format!("failed reading `{}`: {e}", file.display()))
+            })?;
+            let col = match parse_artifact_yaml(&raw)? {
+                Artifact::Collection(c) => c,
+                Artifact::Workflow(_) => {
+                    return Err(SaltError::validation(
+                        "`export-openapi` requires a Collection (.api.yaml), not a Workflow",
+                    ));
+                }
+            };
+            let rendered = if json {
+                serde_json::to_string_pretty(&export_openapi(&col))
+                    .map_err(|e| SaltError::internal(format!("json encode failed: {e}")))?
+            } else {
+                export_openapi_yaml(&col)?
+            };
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &rendered).map_err(|e| {
+                        SaltError::storage(format!("failed writing `{}`: {e}", path.display()))
+                    })?;
+                }
+                None => print!("{rendered}"),
+            }
+            Ok(ExitCode::Success)
+        }
     }
 }
 
@@ -368,5 +432,17 @@ mod tests {
                 ..
             }
         ));
+
+        let c5 = Cli::try_parse_from(["salt", "import-openapi", "petstore.yaml"]).unwrap();
+        assert!(matches!(c5.command, Commands::ImportOpenapi { .. }));
+
+        let c6 = Cli::try_parse_from([
+            "salt",
+            "export-openapi",
+            "examples/hello.api.yaml",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(c6.command, Commands::ExportOpenapi { json: true, .. }));
     }
 }
