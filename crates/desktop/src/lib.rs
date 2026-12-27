@@ -4,10 +4,10 @@ use indexmap::IndexMap;
 use salt_core::{
     DefaultAssertionEvaluator, EnvSecretStore, HttpExecutor, RedactingSecretStore, SecretRedactor,
 };
-use salt_error::Result;
+use salt_error::{Result, SaltError};
 use salt_executor::{RedactingEventSink, VecEventSink};
 use salt_expr::RhaiEngine;
-use salt_model::RunResult;
+use salt_model::{export_openapi, export_openapi_yaml, import_openapi, RunResult};
 use salt_runner::{parse_artifact_yaml, Artifact, Runner};
 use salt_storage::Storage;
 use salt_workflow::to_mermaid;
@@ -73,6 +73,31 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> DesktopBridge<H, S> {
     ) -> Result<RunResult> {
         self.make_runner().run_yaml(yaml, env_name, inputs).await
     }
+
+    /// Imports an OpenAPI 3.x spec (YAML or JSON) and returns a `salt/v1` Collection YAML.
+    pub fn import_openapi_spec(&self, spec: &str) -> Result<String> {
+        let col = import_openapi(spec)?;
+        serde_yaml::to_string(&col)
+            .map_err(|e| SaltError::internal(format!("yaml encode failed: {e}")))
+    }
+
+    /// Exports a `salt/v1` Collection YAML as an OpenAPI 3.0.3 spec (YAML or JSON).
+    pub fn export_openapi_spec(&self, yaml: &str, json: bool) -> Result<String> {
+        let col = match parse_artifact_yaml(yaml)? {
+            Artifact::Collection(c) => c,
+            Artifact::Workflow(_) => {
+                return Err(SaltError::validation(
+                    "OpenAPI export requires a Collection, not a Workflow",
+                ));
+            }
+        };
+        if json {
+            serde_json::to_string_pretty(&export_openapi(&col))
+                .map_err(|e| SaltError::internal(format!("json encode failed: {e}")))
+        } else {
+            export_openapi_yaml(&col)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +133,10 @@ requests:
         assert!(bridge.workflow_mermaid(yaml).unwrap().contains("Desktop Smoke"));
         let res = bridge.run_yaml(yaml, None, &IndexMap::new()).await.unwrap();
         assert!(res.is_success());
+
+        let exported = bridge.export_openapi_spec(yaml, false).unwrap();
+        assert!(exported.contains("3.0.3"));
+        let reimported = bridge.import_openapi_spec(&exported).unwrap();
+        assert!(reimported.contains("Desktop Smoke"));
     }
 }

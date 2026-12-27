@@ -35,6 +35,22 @@ mod app {
             .map_err(|e| e.to_string())
     }
 
+    #[tauri::command]
+    fn import_openapi(state: tauri::State<'_, ProdBridge>, spec: String) -> Result<String, String> {
+        state.import_openapi_spec(&spec).map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    fn export_openapi(
+        state: tauri::State<'_, ProdBridge>,
+        yaml: String,
+        json: bool,
+    ) -> Result<String, String> {
+        state
+            .export_openapi_spec(&yaml, json)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn run() {
         let bridge = DesktopBridge::new(
             Arc::new(ReqwestExecutor::default()),
@@ -45,7 +61,9 @@ mod app {
             .invoke_handler(tauri::generate_handler![
                 validate_yaml,
                 workflow_mermaid,
-                run_yaml
+                run_yaml,
+                import_openapi,
+                export_openapi
             ])
             .run(tauri::generate_context!())
             .expect("error running Tasting Salt desktop");
