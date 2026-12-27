@@ -6,6 +6,7 @@
 pub mod collection;
 pub mod event;
 pub mod http;
+pub mod openapi;
 pub mod workflow;
 
 pub use collection::{Assertion, AssertionOutcome, Collection, Environment, LatencyConstraint};
@@ -13,6 +14,7 @@ pub use event::{RunEvent, RunId, RunResult, RunState, RunStatus, StepResult};
 pub use http::{
     Auth, Body, GraphqlBody, HttpMethod, MultipartField, PreparedRequest, RawResponse, RequestSpec,
 };
+pub use openapi::{export_openapi, export_openapi_yaml, import_openapi};
 pub use workflow::{
     AssertStep, BranchStep, CheckpointStep, DelayStep, Edge, JoinPolicy, LoopStep, OnError,
     ParallelStep, ParamDecl, RequestStep, ScriptStep, Step, StepKind, SubWorkflowStep,
