@@ -29,9 +29,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
+
+/// Atomic Prometheus counters for `salt-server`.
+#[derive(Debug, Default)]
+pub struct ServerMetrics {
+    pub runs_total: AtomicU64,
+    pub runs_succeeded: AtomicU64,
+    pub runs_failed: AtomicU64,
+    pub webhooks_received: AtomicU64,
+}
 
 /// Shared server state parameterized over [`HttpExecutor`] and [`Storage`].
 pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
@@ -51,6 +61,8 @@ pub struct AppState<H: HttpExecutor + 'static, S: Storage + 'static> {
     pub event_logs: RwLock<HashMap<String, Vec<RunEvent>>>,
     /// Workspace-scoped runtime secrets set via `POST /api/v1/workspaces/{ws}/secrets`.
     pub workspace_secrets: Arc<RwLock<HashMap<(String, String), String>>>,
+    /// Prometheus metrics counters.
+    pub metrics: ServerMetrics,
 }
 
 impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
@@ -67,6 +79,7 @@ impl<H: HttpExecutor + 'static, S: Storage + 'static> AppState<H, S> {
             cancellations: RwLock::new(HashMap::new()),
             event_logs: RwLock::new(HashMap::new()),
             workspace_secrets: Arc::new(RwLock::new(HashMap::new())),
+            metrics: ServerMetrics::default(),
         }
     }
 
@@ -172,6 +185,7 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
 ) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics::<H, S>))
         .route(
             "/api/v1/workspaces/{ws}/collections",
             post(save_collection::<H, S>),
@@ -236,6 +250,36 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "salt-server" }))
+}
+
+async fn prometheus_metrics<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+) -> Response {
+    let total = state.metrics.runs_total.load(Ordering::Relaxed);
+    let ok = state.metrics.runs_succeeded.load(Ordering::Relaxed);
+    let fail = state.metrics.runs_failed.load(Ordering::Relaxed);
+    let hooks = state.metrics.webhooks_received.load(Ordering::Relaxed);
+
+    let body = format!(
+        "# HELP salt_runs_total Total number of executed runs.\n\
+         # TYPE salt_runs_total counter\n\
+         salt_runs_total {total}\n\
+         # HELP salt_runs_succeeded Total number of succeeded runs.\n\
+         # TYPE salt_runs_succeeded counter\n\
+         salt_runs_succeeded {ok}\n\
+         # HELP salt_runs_failed Total number of failed runs.\n\
+         # TYPE salt_runs_failed counter\n\
+         salt_runs_failed {fail}\n\
+         # HELP salt_webhooks_received_total Total number of webhook callbacks received.\n\
+         # TYPE salt_webhooks_received_total counter\n\
+         salt_webhooks_received_total {hooks}\n"
+    );
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
 }
 
 async fn save_collection<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -354,6 +398,13 @@ async fn trigger_run<H: HttpExecutor + 'static, S: Storage + 'static>(
     let result = runner
         .run_yaml(&req.yaml, req.env.as_deref(), &req.inputs)
         .await?;
+
+    state.metrics.runs_total.fetch_add(1, Ordering::Relaxed);
+    if result.is_success() {
+        state.metrics.runs_succeeded.fetch_add(1, Ordering::Relaxed);
+    } else {
+        state.metrics.runs_failed.fetch_add(1, Ordering::Relaxed);
+    }
 
     if let Ok(mut logs) = state.event_logs.write() {
         logs.insert(result.run_id.0.clone(), result.events.clone());
@@ -537,6 +588,10 @@ async fn receive_webhook<H: HttpExecutor + 'static, S: Storage + 'static>(
     Path((run_id, step_id)): Path<(String, String)>,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    state
+        .metrics
+        .webhooks_received
+        .fetch_add(1, Ordering::Relaxed);
     state.webhook_bus.publish(&run_id, &step_id, payload).await;
     (
         StatusCode::ACCEPTED,
@@ -717,6 +772,7 @@ mod tests {
         assert_eq!(save_col.status(), StatusCode::CREATED);
 
         let vers_resp = app
+            .clone()
             .oneshot(
                 Request::get("/api/v1/workspaces/acme/collections/DemoCol/versions")
                     .body(Body::empty())
@@ -725,6 +781,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vers_resp.status(), StatusCode::OK);
+
+        let metrics_resp = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_body = axum::body::to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&metrics_body);
+        assert!(text.contains("salt_runs_total 0"));
     }
 
     #[tokio::test]
