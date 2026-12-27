@@ -22,7 +22,10 @@ use salt_core::{
 use salt_error::{Result as SaltResult, SaltError};
 use salt_executor::{EventSink, InMemoryWebhookBus, RedactingEventSink, WebhookBus};
 use salt_expr::{RhaiEngine, ScriptEngine};
-use salt_model::{Collection, RunEvent, RunId, RunResult, RunState, SecretString, Workflow};
+use salt_model::{
+    export_openapi, import_openapi, Collection, RunEvent, RunId, RunResult, RunState,
+    SecretString, Workflow,
+};
 use salt_runner::Runner;
 use salt_storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -199,6 +202,14 @@ pub fn build_router_with_middleware<H: HttpExecutor + 'static, S: Storage + 'sta
             get(list_collection_versions::<H, S>),
         )
         .route(
+            "/api/v1/workspaces/{ws}/collections/import/openapi",
+            post(import_collection_openapi::<H, S>),
+        )
+        .route(
+            "/api/v1/workspaces/{ws}/collections/{name}/export/openapi",
+            get(export_collection_openapi::<H, S>),
+        )
+        .route(
             "/api/v1/workspaces/{ws}/workflows",
             post(save_workflow::<H, S>),
         )
@@ -305,6 +316,29 @@ async fn list_collection_versions<H: HttpExecutor + 'static, S: Storage + 'stati
 ) -> std::result::Result<Json<Value>, ApiError> {
     let versions = state.storage.list_collection_versions(&ws, &name).await?;
     Ok(Json(json!({ "name": name, "versions": versions })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportOpenapiRequest {
+    spec: String,
+}
+
+async fn import_collection_openapi<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path(ws): Path<String>,
+    Json(req): Json<ImportOpenapiRequest>,
+) -> std::result::Result<(StatusCode, Json<Collection>), ApiError> {
+    let col = import_openapi(&req.spec)?;
+    state.storage.save_collection(&ws, &col).await?;
+    Ok((StatusCode::CREATED, Json(col)))
+}
+
+async fn export_collection_openapi<H: HttpExecutor + 'static, S: Storage + 'static>(
+    State(state): State<Arc<AppState<H, S>>>,
+    Path((ws, name)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let col = state.storage.load_collection(&ws, &name).await?;
+    Ok(Json(export_openapi(&col)))
 }
 
 async fn save_workflow<H: HttpExecutor + 'static, S: Storage + 'static>(
@@ -792,6 +826,43 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&metrics_body);
         assert!(text.contains("salt_runs_total 0"));
+    }
+
+    #[tokio::test]
+    async fn openapi_import_and_export_endpoints_round_trip() {
+        let app = build_router(Arc::new(AppState::new(
+            Arc::new(MockHttpExecutor::new()),
+            Arc::new(InMemoryStorage::new()),
+        )));
+
+        let spec = "openapi: 3.0.3\ninfo:\n  title: API\nservers:\n  - url: https://api.example.com\npaths:\n  /health:\n    get:\n      operationId: health\n      responses:\n        '200':\n          description: OK\n";
+        let imp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/workspaces/acme/collections/import/openapi")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "spec": spec }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imp.status(), StatusCode::CREATED);
+
+        let exp = app
+            .oneshot(
+                Request::get("/api/v1/workspaces/acme/collections/API/export/openapi")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(exp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["openapi"], "3.0.3");
+        assert!(val["paths"]["/health"]["get"].is_object());
     }
 
     #[tokio::test]
