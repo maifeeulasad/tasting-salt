@@ -7,7 +7,7 @@ description = "Tauri v2 desktop backend shell wrapping the Astro + React UI for 
 
 [features]
 default = []
-tauri-app = ["dep:tauri"]
+tauri-app = ["dep:tauri", "dep:tauri-build"]
 
 [dependencies]
 salt-error.workspace = true
@@ -23,3 +23,6 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
 tauri = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
