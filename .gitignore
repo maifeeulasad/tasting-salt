@@ -9,6 +9,9 @@ Cargo.lock
 /ui/node_modules/
 /ui/dist/
 /ui/.astro/
+
+# TypeScript SDK build output
+/sdk/ts/dist/
 .pnpm-store/
 .salt-server/
 .salt/
